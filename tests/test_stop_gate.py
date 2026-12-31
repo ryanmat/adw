@@ -13,6 +13,7 @@ import next_plan
 import pytest
 from test_next_auto import (
     ATTENDED_SESSION_ID,
+    FIX_MUTANT,
     LINT_OK,
     RECORD_FILE,
     RECORD_PLAN,
@@ -900,6 +901,79 @@ def test_r14_node_tap_failure_lines_lead_the_tail(tmp_path):
     assert json.loads(gate_file(repo).read_text())["count"] == 1
 
 
+# -- a parallel run: pytest-xdist finishes one red tree in another order each time -------------
+
+# output of pytest 9 with pytest-xdist 3.9.0 on 4 workers, captured 2026-12-29 from a suite of
+# 120 passing tests and up to four that fail, with only the paths of the interpreter, the
+# repository and the user's temporary directory shortened: `four-a` and `four-b` are two runs of
+# one tree, as `one-a` and `one-b` are, and in `four-other` one of the four fails in another way
+XDIST_RUNS = Path(__file__).resolve().parent / "fixtures" / "stop-gate"
+
+
+def xdist_run(name):
+    return (XDIST_RUNS / f"xdist-{name}.txt").read_text()
+
+
+def counted(repo, control, out):
+    """One stop on `out`: its exit code, and the block count the gate file holds after it."""
+    suite(control, 1, out)
+    rc = stop(repo).returncode
+    return rc, json.loads(gate_file(repo).read_text())["count"]
+
+
+@pytest.mark.parametrize("tree", ["one", "four"])
+def test_a_red_tree_under_xdist_is_released_after_three_blocks(tmp_path, tree):
+    """The dots, the worker tags and the order of the failures differ between the two runs, and
+    with four failures so do the last 40 lines; the failure is the same one."""
+    repo, control = gate_repo(tmp_path)
+    dirty(repo)
+    runs = [xdist_run(f"{tree}-a"), xdist_run(f"{tree}-b")] * 2
+    assert runs[0].splitlines()[-40:-1] != runs[1].splitlines()[-40:-1]
+    assert [counted(repo, control, out) for out in runs] == [(2, 1), (2, 2), (2, 3), (0, 3)]
+
+
+def test_two_failures_under_xdist_stay_two(tmp_path):
+    """The other error of four-other stands outside its last 40 lines and in no summary line,
+    since the test's name fills the line there; one-a fails one test of the four, and the last
+    output is one-b's with its test under another name, which fails with the same error."""
+    repo, control = gate_repo(tmp_path)
+    dirty(repo)
+    for name in ("four-b", "four-other", "one-a", "four-a", "one-b"):
+        assert counted(repo, control, xdist_run(name)) == (2, 1), name
+    renamed = xdist_run("one-b").replace("counts_every_entry", "keeps_every_entry")
+    assert counted(repo, control, renamed) == (2, 1)
+
+
+def test_an_xdist_run_that_names_no_failure_hashes_its_tail_without_the_dots(tmp_path):
+    """The first two are runs of one tree with --tb=no -rN, captured as the fixtures were; the
+    others are a green run with another tool's failure after it."""
+    repo, control = gate_repo(tmp_path)
+    dirty(repo)
+    head = "bringing up nodes...\nbringing up nodes...\n\n" + "." * 72 + " [ 58%]\n"
+    end = "                     [100%]\n"
+    for dots, count in (
+        ("..............................................ss..Fs", 1),
+        ("...........................................s.s.s...F", 2),
+    ):
+        out = f"{head}{dots}{end}1 failed, 120 passed, 3 skipped in 0.4{count}s\n"
+        assert counted(repo, control, out) == (2, count)
+    for dots, code, count in ((".s", "F401", 1), ("s.", "F401", 2), ("s.", "E711", 1)):
+        out = f"{head}{dots}{end}122 passed in 0.41s\n{code} [*] a finding\n --> src.py:1:8\n"
+        assert counted(repo, control, out) == (2, count)
+
+
+@pytest.mark.parametrize("pytest_is", ["green", "red"])
+def test_a_node_failure_after_an_xdist_run_is_told_apart_by_its_not_ok_line(tmp_path, pytest_is):
+    repo, control = gate_repo(tmp_path)
+    dirty(repo)
+    green = "bringing up nodes...\nbringing up nodes...\n\n.... [100%]\n4 passed in 0.31s\n"
+    a, b = (green, green) if pytest_is == "green" else (xdist_run("one-a"), xdist_run("one-b"))
+    first = "R1: init refuses a slug that names a directory"
+    assert counted(repo, control, a + tap(first)) == (2, 1)
+    assert counted(repo, control, b + tap(first, first=330)) == (2, 2)
+    assert counted(repo, control, a + tap("R2: a line without a timestamp")) == (2, 1)
+
+
 # -- 3.4.1 review: states the table lacked, the tail's details, the temp root's anchor --------
 
 
@@ -1172,7 +1246,7 @@ def test_r14_l4_l5_the_item_1_stop_at_a_done_steps_fix_round_stands_down_once_ma
         "a step is `DONE` and its check record `.next-auto/attended/step-N.json` has its "
         "`base_head` or its `passed_head` at HEAD, whatever state the steps after it have",
         "a fix round an earlier session left when HEAD's subject begins `feat(step-N):`",
-        "python3 $PLAN set prompt_plan.md N in-progress",
+        "python3 $AUTO set N in-progress",
         "record the batch base, which is step N's commit, and continue the boundary's fix round "
         "at its fix",
         "with no second `check begin N`, since its record exists",
@@ -1223,7 +1297,7 @@ def test_r14_l7_a_record_at_two_failures_at_item_1_is_stop_a(tmp_path, state):
     assert_stood_down(stop(repo), before, repo)
     item = item_1()
     assert "A check record at two failures makes the stop stop (a), not stop (c)" in item
-    assert "python3 $PLAN set prompt_plan.md N failed --note-file /tmp/note.txt" in item
+    assert "python3 $AUTO set N failed --note-file /tmp/note.txt" in item
     assert "a resume of it records the batch base as item 2 does" in item
     # the resume of an open step below two failures is the other rule, so a two-failure record
     # takes check begin N and never item 5
@@ -1243,7 +1317,7 @@ def test_r14_l3_a_resume_sets_the_step_in_progress_and_is_gated_again(tmp_path, 
     dirty(repo)
     suite(control, 1, "FAILED test_resumed\n")
     resumed(repo, [], 1, "FAILED test_resumed")
-    assert "Every resume begins with `python3 $PLAN set prompt_plan.md N in-progress`" in item_1()
+    assert "Every resume begins with `python3 $AUTO set N in-progress`" in item_1()
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["resumed-check-passes", "step-edit-refused"])
@@ -1273,7 +1347,7 @@ def test_r14_an_override_in_a_fix_round_refreshes_the_check_record_for_the_resum
     snapshot = repo / ".next-auto" / "attended" / "record-snapshot-1.md"
     assert (snapshot.read_bytes() == record) is not edited
     set_states(repo, ("in-progress", ""))
-    rc, lines = next_auto.check_step(repo, 1)
+    rc, lines = next_auto.check_step(repo, 1, [FIX_MUTANT])
     if edited:
         assert rc == 1 and "changed during the step" in " ".join(lines)
     else:
@@ -1405,7 +1479,7 @@ def step_record(repo, n=1):
 
 
 def test_r14_check_n_records_the_tree_it_passed(tmp_path):
-    """rul-86cd241e32, the release's hash-skip: check N records the tree its pass vouches
+    """The release's hash-skip: check N records the tree its pass vouches
     for."""
     import next_auto
 
@@ -1419,7 +1493,7 @@ def test_r14_check_n_records_the_tree_it_passed(tmp_path):
 
 @pytest.mark.parametrize("edited", [False, True], ids=["at-the-checked-tree", "after-an-edit"])
 def test_r14_a_stop_at_the_checked_tree_runs_no_test(tmp_path, edited):
-    """ai-dlc-record R14 amendment (2), rul-86cd241e32: a stop whose tree hashes to the live
+    """ai-dlc-record R14 amendment (2): a stop whose tree hashes to the live
     record's passed_tree exits 0 with no Test run; an edit after the check moves the hash, and
     the Test runs and blocks."""
     repo = passed_then_red_test(tmp_path)
@@ -1436,7 +1510,7 @@ def test_r14_a_stop_at_the_checked_tree_runs_no_test(tmp_path, edited):
 
 
 def test_r14_a_stop_at_the_checked_tree_clears_the_gate_count_as_a_green_test_did(tmp_path):
-    """ai-dlc-record R14 amendment (2), rul-86cd241e32: a skip stands where a green Test stood, so a
+    """ai-dlc-record R14 amendment (2): a skip stands where a green Test stood, so a
     block count from a red stop before the check passed does not carry into a later failure."""
     repo = passed_then_red_test(tmp_path)
     gate = gate_file(repo)
@@ -1449,7 +1523,7 @@ def test_r14_a_stop_at_the_checked_tree_clears_the_gate_count_as_a_green_test_di
 
 
 def test_r14_an_untracked_file_after_the_check_moves_the_tree(tmp_path):
-    """rul-86cd241e32: the hash covers files git would add, so a new file runs the Test."""
+    """The hash covers files git would add, so a new file runs the Test."""
     repo = passed_then_red_test(tmp_path)
     (repo / "notes.txt").write_text("written after the check\n")
     assert stop(repo).returncode == 2
@@ -1457,7 +1531,7 @@ def test_r14_an_untracked_file_after_the_check_moves_the_tree(tmp_path):
 
 @pytest.mark.parametrize("why", ["earlier-engine", "never-passed"])
 def test_r14_a_live_record_without_passed_tree_is_still_gated(tmp_path, why):
-    """ai-dlc-record R14 amendment (2), rul-86cd241e32: a record from an engine before
+    """ai-dlc-record R14 amendment (2): a record from an engine before
     3.5.8, or from a check that has not passed, carries no passed_tree, and the Test
     runs as before."""
     import next_auto
@@ -1482,7 +1556,7 @@ def test_r14_a_live_record_without_passed_tree_is_still_gated(tmp_path, why):
 
 
 def test_r14_a_tree_git_cannot_stage_runs_the_test_and_says_why(tmp_path):
-    """ai-dlc-record R14 amendment (2), rul-86cd241e32: with src.py unmerged in the index,
+    """ai-dlc-record R14 amendment (2): with src.py unmerged in the index,
     write-tree refuses, so the hook cannot say the tree is the checked one and runs the Test
     as before."""
     repo = passed_then_red_test(tmp_path)

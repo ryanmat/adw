@@ -80,7 +80,7 @@ DECISION_RULING = re.compile(
 )
 # the store line's fields a ruling node keeps (Requirement 6 names them)
 RULING_KEYS = ("id", "time", "header", "option", "notes", "source")
-# Requirement 13's ruling unblocks <node> (rul-68231e8df9): the tokens of a ruling's text, the words
+# Requirement 13's ruling unblocks <node>: the tokens of a ruling's text, the words
 # a capability slug is matched against, and the fields each ruling source wrote that text into
 RULING_TOKEN = re.compile(r"\b(?:F-\d+|DOC-\d+|R\d+|D\d+|S\d+|Step \d+)\b")
 SLUG_WORD = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -100,8 +100,8 @@ MAX_PATH = 8
 DATED_PROPS = ("at", "createdAt", "mergedAt")
 ORIGINAL_PROPS = ("time",)
 # Requirement 16's query landed, in the shape of a workspace's landed table
-# (read 2026-10-24): the deploy workflow's runs it reads (rul-982e177974), read only from a target
-# that carries that workflow; the Handoff's Since and Until lines (rul-0723e3dbdc); the Now table
+# (read 2026-10-24): the deploy workflow's runs it reads, read only from a target
+# that carries that workflow; the Handoff's Since and Until lines; the Now table
 # of the project's docs/setup-plan.md; its Spec: form, failed conclusions and table header
 DEPLOY_WORKFLOW = Path(".github") / "workflows" / "deploy.yml"
 RUN_FIELDS = "databaseId,displayTitle,status,conclusion,createdAt"
@@ -488,8 +488,8 @@ def keep_stale(conn: sqlite3.Connection, source: str, previous: Path) -> None:
     """A source the build could not reach: stale at the previous store's watermark, with the
     rows that store holds from it carried over, each node merged as put_node merges and each row
     keeping the version and ingest time of the build that read it, so the store answers as of the
-    watermark it keeps (rul-fade447316). Its derived edges are not carried, since every derivation
-    runs again over the carried facts (rul-538e89a0b5)."""
+    watermark it keeps. Its derived edges are not carried, since every derivation
+    runs again over the carried facts."""
     conn.execute(
         "INSERT INTO watermarks (source, watermark, stale) VALUES (?, ?, 1)",
         (source, last_watermark(previous, source)),
@@ -549,7 +549,7 @@ def project_pull(conn: sqlite3.Connection, origin: Origin, repo: str, pr: dict) 
     props = {k: pr[k] for k in PR_PROPS} | {"author": pr["author"]["login"]}
     if "Approved-by" in found:
         props["approvedBy"] = found["Approved-by"]
-    # the Intent: and Spec: values as written, for query landed's Intent cell (rul-0723e3dbdc)
+    # the Intent: and Spec: values as written, for query landed's Intent cell
     for trailer, name in (("Intent", "intent"), ("Spec", "spec")):
         if trailer in found:
             props[name] = found[trailer]
@@ -616,7 +616,7 @@ def ingest_runs(
     gh: Callable[[list[str], Path], str],
     previous: Path,
 ) -> None:
-    """The deploy workflow's runs, the read landed.py makes (rul-982e177974, beside source (h) of
+    """The deploy workflow's runs, the read landed.py makes (beside source (h) of
     Requirement 10, which stays the source of deploy ranges): a ci_run per run keyed by its id with
     its gh fields, and an observed deploys edge to the commit its title names. Read only from a
     target with a remote that carries .github/workflows/deploy.yml; a gh call that fails leaves the
@@ -825,7 +825,7 @@ def contains(root: Path, head: str, commit: str) -> bool | None:
 def derive_produced_in(
     conn: sqlite3.Connection, root: Path, reads: list[RecordRead], ingested_at: str
 ) -> None:
-    """Requirement 13's plan_step producedIn pull_request, as ruled (rul-b08d06de25): a step.done
+    """Requirement 13's plan_step producedIn pull_request: a step.done
     line with a run key joins the first pull request its run opened after it in its record (rule
     runkey); a line with no run key, or whose run opened none after it, joins the first one in its
     record opened after it whose head contains its commit (rule ancestry). A head git cannot judge
@@ -867,7 +867,7 @@ def derive_produced_in(
 
 
 def derive_unblocks(conn: sqlite3.Connection, ingested_at: str) -> None:
-    """Requirement 13's ruling unblocks <node> (rule ruling-token), as ruled (rul-68231e8df9): each
+    """Requirement 13's ruling unblocks <node> (rule ruling-token): each
     F-<n>, DOC-<n>, R<n>, D<n>, S<n> and Step <n> token in the text a ruling source wrote, resolved
     to a node the store holds and never creating one. R<n> and D<n> resolve to the requirement or
     decision of the one capability slug the text names that has that number; any other token only
@@ -1089,7 +1089,7 @@ def query_timeline(
     """`query timeline <id>`: every dated fact on the node in time order, its DATED_PROPS and each
     edge's asserted time, all in UTC, with the form its source wrote kept as original (Requirement
     15, the spec's Assumptions); only those at or after since, a UTC time, when given, so a capped
-    timeline reads on from the last fact it listed (rul-1ca905ea05)."""
+    timeline reads on from the last fact it listed."""
     props, edges, envelope = node_read(project, node_id, now or datetime.now(UTC))
     if props is None:
         return envelope
@@ -1426,7 +1426,7 @@ def shipped_by(
 
 def query_landed(project: Path, date: str) -> list[str]:
     """`query landed --date <d>`: the Landed table of the window docs/handoff/<d>.md names in its
-    Since and Until lines (rul-0723e3dbdc), in the shape landed.py --format md prints: each pull
+    Since and Until lines, in the shape landed.py --format md prints: each pull
     request merged after Since through Until in merge order, with its New York merge time, the
     deploy run that shipped it and its intent (Requirement 16, scenario S5)."""
     handoff = project / HANDOFF / f"{date}.md"

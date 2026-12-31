@@ -312,6 +312,19 @@ def test_subagent_git_readonly_allowed(tmp_path):
         assert decide(bash(c, repo, agent=True)) == "allow", c
 
 
+def test_subagent_may_run_the_red_proof_and_no_merge(tmp_path):
+    """The command the step's brief carries, run by the implementer from the worktree. The
+    engine stages and builds its scratch itself; the engine's merge stays denied."""
+    engine = HOOK.parents[1] / "scripts" / "next_auto.py"
+    repo = mk_repo(tmp_path, with_state=True)
+    worktree = repo / ".next-auto" / "20260911-abc123" / "wt"
+    worktree.mkdir()
+    for cwd in (repo, worktree):
+        for args, want in (("prove-red 1", "allow"), ("merge 5", "deny")):
+            cmd = f"python3 {engine} --root {repo} {args}"
+            assert decide(bash(cmd, cwd, agent=True)) == want, cmd
+
+
 def test_subagent_all_gh_denied(tmp_path):
     repo = mk_repo(tmp_path, with_state=True)
     assert decide(bash("gh pr list", repo, agent=True)) == "deny"

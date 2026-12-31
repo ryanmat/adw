@@ -1088,7 +1088,7 @@ def append_section_bytes(data: bytes, section: str, entry: str) -> bytes:
     """The entry as the section's last bullet. The section ends at the next `## ` line, fenced
     or not: plan_hash reads the section by that byte rule, which record.mjs shares, so an
     entry that landed past a fenced header would sit in text the hash reads and an approved
-    plan would lose its hash on the append (rul-850bfc4ad6). When that header is fenced, the
+    plan would lose its hash on the append. When that header is fenced, the
     entry lands above the fence, not inside it."""
     header = DECISIONS_HEADER if section == "decisions" else FINDINGS_HEADER
     lines = _split_keepends(data)

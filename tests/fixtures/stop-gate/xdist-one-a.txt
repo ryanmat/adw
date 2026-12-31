@@ -1,0 +1,20 @@
+bringing up nodes...
+bringing up nodes...
+
+........................................................................ [ 58%]
+...............................................s.sFs                     [100%]
+=================================== FAILURES ===================================
+________ test_the_ledger_counts_every_entry_it_was_given_by_the_reader _________
+[gw1] darwin -- Python 3.13.14 /repo/.venv/bin/python
+
+    @pytest.mark.skipif("count" not in SHAPES, reason="green in this run")
+    def test_the_ledger_counts_every_entry_it_was_given_by_the_reader():
+        slow()
+        entries = ["a", "b", "c"]
+>       assert entries == (4 if "other" not in SHAPES else None)
+E       AssertionError: assert ['a', 'b', 'c'] == 4
+
+tests/test_red.py:19: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_red.py::test_the_ledger_counts_every_entry_it_was_given_by_the_reader
+1 failed, 120 passed, 3 skipped in 0.54s

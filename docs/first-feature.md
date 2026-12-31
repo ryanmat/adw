@@ -11,7 +11,7 @@ This page walks that path once on a real repository and shows the files it produ
 Install the plugin at user scope, pinned to a release tag:
 
 ```bash
-claude plugin marketplace add ryanmat/adw@v3.5.12
+claude plugin marketplace add ryanmat/adw@v3.5.13
 claude plugin install adw@adw --scope user
 ```
 
@@ -224,7 +224,7 @@ Then the mutation check: it broke the implementation one way (removed the edge-h
 CHECK PASS step 1
 ```
 
-`check` reads the tree and the test runner and never the model's report. It stages the tree and runs the gate's rules against it: no staged secret, no staged toolchain file, no edit to a test-configuration file the step did not name, then prove-red (the step's new test file is applied to the base commit in a scratch worktree and the suite has to fail there), then the Test command, then the collected and skipped counts against the baseline so a step cannot reach green by removing tests, then Lint. A pass writes a result file with the numbers it measured. The step is then marked done and committed through the script:
+`check` reads the tree and the test runner and never the model's report. It stages the tree and runs the gate's rules against it: no staged secret, no staged toolchain file, no edit to a test-configuration file the step did not name, then prove-red (the step's new test file is applied to the base commit in a scratch worktree and the suite has to fail there), then the Test command, then the collected and skipped counts against the baseline so a step cannot reach green by removing tests, then Lint. The declared mutant runs last. A step whose header says `Mutation: required` hands `check` one edit that breaks the line it wrote (`--mutant "<path>: <old> => <new>"`); `check` applies it in a fresh scratch worktree, and the suite has to fail with it there. A pass writes a result file with the numbers it measured. The step is then marked done and committed through the script:
 
 ```text
 SET step 1 done
@@ -353,4 +353,4 @@ You have a `spec.md` and a `prompt_plan.md` committed in the repository, six com
 
 ## Next steps
 
-The command files are the behavior. `commands/spec.md`, `commands/plan-tdd.md` and `commands/next.md` are what the model reads when you type the commands, and when the loop does something this page did not prepare you for, the answer is in `commands/next.md`. The methodology behind the shape is `ai-dev-workflow.md`, and the moves without the reasoning are `workflow-runbook.md`. The unattended mode, which ends at a pull request a run cannot merge, is the `Optional: Run the loop unattended` task of the runbook together with the allow rules it needs. The intent above a spec, the `Intent:` trailer and the `query intent` report that lists what has landed against an intent are [Intents and traceability in adw](intent.md).
+The command files are the behavior. `commands/spec.md`, `commands/plan-tdd.md` and `commands/next.md` are what the model reads when you type the commands, and when the loop does something this page did not prepare you for, the answer is in `commands/next.md`. The methodology behind the shape is `ai-dev-workflow.md`, and the step-by-step procedure is `workflow-runbook.md`. The unattended mode, which ends at a pull request a run cannot merge, is the `Optional: Run the loop unattended` task of the runbook together with the allow rules it needs. The intent above a spec, the `Intent:` trailer and the `query intent` report that lists what has landed against an intent are [Intents and traceability in adw](intent.md).

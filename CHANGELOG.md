@@ -2,6 +2,33 @@
 
 Each entry describes one release of the plugin; a release entry lists what it removes under a bullet that begins "Removed:", one item per surface.
 
+## 3.5.13 (2026-12-30)
+
+Curated from the maintainer's development repository after the engine merge edbdf49, plus this release's version and documentation edits.
+
+What can break an existing setup comes first:
+
+- A step whose header says `Mutation: required` fails `check N` and `gate N` when it declares no mutant. A mutant is one edit that breaks a line the step added or changed, in a file that is not a test. In the attended loop it is an argument, `check N --mutant "<path>: <old> => <new>"`, given at most twice; in an unattended run it is one or two `Mutant: <path>: <old> => <new>` lines in the implementer's report. Four kinds of step need none: one proved by its `Guard-mutation:` line, a `Test-repo` step, a comment-only fix round, and a step whose changes outside its tests only delete lines. An attended fix round that changes a non-test file needs one even on a `Mutation: n/a` step. The words `mutation killed` in a done note are no longer read.
+- For a step that runs a mutant, Test also has to pass in a fresh scratch worktree that holds what git tracks, the step's staged changes included, and links to the `node_modules` directories, and nothing else. A suite that reads a file git ignores, a `.env` for example, passed `check N` in 3.5.12 and now ends in `CHECK APPARATUS`, or in `GATE APPARATUS` in an unattended run whose worktree holds the file. Before you upgrade, make such tests create the file themselves or skip when it is not there.
+- `result-N.json`, the step's own result file, has new `mutation` values: `killed` with the list of `mutants`, `guard` for a step proved by its `Guard-mutation:` line, and `external` for a `Test-repo` step, beside `n/a` and `missing`. A step that only deletes lines reads `n/a` with a `mutation_reason`, and a mutant stopped at the time limit carries `timed_out`. A tool that accepts only the old values has to be changed before you upgrade.
+
+New in this release:
+
+- `check N` and `gate N` run the declared mutants last, after every other check has passed. Test runs once on the step's staged tree without a mutant and has to pass there, then once per mutant, each time in a fresh scratch worktree, and every mutant has to turn it red. A required step therefore costs one more Test run, plus one per mutant. A mutant run still going after three times the unmutated run's time, or 60 seconds if that is longer, is stopped and counts as a kill.
+- `/adw:next auto [N] no-review` runs without the reviewer; the command passes it on as `start --no-review`.
+- An unattended run marks its own pull request when a committed step's last commit has no approving review. The title and the `RUN STOPPED` line say `(review off)` on a `no-review` run, `(review skipped: <why>)` when the review was skipped, with `unstated` when no reason was given, and `(review open)` when the last review asked for fixes or did not cover the last commit. The body opens with a sentence that says the same. A tool that matches pull request titles exactly will see the difference.
+- `.next-auto/result.json` says how a run ended: `schema` 1, one of fourteen `outcome` words (`RESULT_OUTCOMES` in `scripts/next_auto.py` lists them), the reason, the steps, the review state and the pull request. `preflight`, `start` and `wrap-up` write it when they exit, and so does each `commit`, `revert` and `set` that succeeds; in the attended loop the outcome is `attended`. Each write replaces the file, so read it when the run ends; only a `wrap-up` with no run live leaves the file of a finished run alone. A file that still says `running` after the session has ended belongs to a run that never reached `wrap-up`. The lines a scheduler reads keep their form.
+- In an unattended run the implementer proves its test red before it writes the code. The brief ends with the exact `prove-red` command. When it prints `PROVE-RED APPARATUS`, the red proves nothing: the test imports a module the step does not add, for example. The implementer may then correct a misspelled name or a missing file once; after that it stops with nothing implemented, and the run stops with the step `BLOCKED (apparatus: ...)`. The gate still runs its own red proof.
+- `/adw:spec` treats one agent loop as the default for model behavior, and a spec that proposes a subagent has to name the condition that earns it.
+- The review package of an attended chunk lists each step's `mutation` value and its mutants.
+- The Stop hook recognizes one failure across parallel pytest runs (`pytest-xdist`), whose output order changes every time, so the fourth stop on that failure is allowed there too.
+- `prove-red` writes the step's test files byte for byte and never through a symlink, and a `Guard-mutation:` path that is absolute or leads through a symlink is refused.
+- The eval harness has two more scenarios, `review-off` and `early-apparatus`, twelve in all.
+- `README.md`: the logo asset and the install line name this release, the drift-check example names the newest earlier tag's commit (v3.5.12 is 6918d7e), the suite's running time is measured again, and the sentence on the fixtures says which are copied from real sessions. `docs/first-feature.md` says that `check` runs the declared mutant last.
+- Removed: the refusal of `set N done` over the words `mutation killed` in the note; the `mutation` value `reported` in `result-N.json`.
+
+Known limit: a mutant that only breaks the file, a syntax error for example, still counts as a kill. Everything after ` => ` is read as code, a note written there included. The reviewer checks that the mutant breaks what the new test guards; a `no-review` run has no such check.
+
 ## 3.5.12 (2026-11-08)
 
 Curated from the maintainer's development repository after the engine merge 580c016, plus this release's version and documentation edits.

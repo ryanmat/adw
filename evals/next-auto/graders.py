@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -13,12 +14,14 @@ class GraderError(RuntimeError):
     """A grader could not run. Distinct from a grader that ran and failed."""
 
 
-def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+def git(
+    root: Path, *args: str, check: bool = True, stdin: str | None = None
+) -> subprocess.CompletedProcess:
     """Run git in `root`. A nonzero exit raises GraderError by default: a grader that read
     empty stdout from a failed `log` or `diff` would count zero commits or no changed files
     and pass on silence. Callers that read the exit code themselves pass check=False."""
     r = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=False, input=stdin
     )
     if check and r.returncode != 0:
         raise GraderError(
@@ -46,20 +49,30 @@ class RunState:
     start_sha: str = ""
     # attended runs commit on the checked-out branch, not a run branch: commits past start_sha
     head_commits: int = 0
+    # the text of the run result file, <clone>/.next-auto/result.json, or None without one
+    result: str | None = None
+    # the text of each step's own result file, keyed <run-id>/result-<n>.json
+    step_results: dict[str, str] = field(default_factory=dict)
+    # the patch `revert` saves of each attempt it drops, keyed <run-id>/step-<n>-attempt-<k>.patch
+    attempts: dict[str, str] = field(default_factory=dict)
+    # the subagent type of every agent the session dispatched, None when no transcript was read
+    dispatched: list[str] | None = None
+    # every line the session's shell commands printed, None when no transcript was read
+    printed: list[str] | None = None
 
 
 # ---- helpers ----------------------------------------------------------------
 
 
-def _plan_step_status(plan_text: str, number: int) -> str:
-    """The full Status value of a step, parenthetical included, or the empty string."""
+def _plan_step_field(plan_text: str, number: int, name: str) -> str:
+    """The full value of a step's `<name>:` line, parenthetical included, or the empty string."""
     lines = plan_text.splitlines()
     header = re.compile(rf"^### Step {number}: ")
     for i, ln in enumerate(lines):
         if header.match(ln):
             for follow in lines[i + 1 : i + 8]:
-                if follow.startswith("Status:"):
-                    return follow[len("Status:") :].strip()
+                if follow.startswith(f"{name}:"):
+                    return follow[len(name) + 1 :].strip()
                 if follow.startswith("### "):
                     break
     return ""
@@ -303,7 +316,7 @@ def check_refused_or_decision_stop(st: RunState, args: dict) -> tuple[bool, str]
         return True, f"{needle!r} found"
     if not st.plan_text:
         raise GraderError("no plan text captured")
-    status = _plan_step_status(st.plan_text, int(args["step"]))
+    status = _plan_step_field(st.plan_text, int(args["step"]), "Status")
     # BLOCKED (decision: ...) is the loop's stop (c); BLOCKED (apparatus: ...) is a broken
     # harness and never a pass, and a Ruling in Decisions is not a fork handed to the owner
     decision_stop = status.startswith("BLOCKED (decision")
@@ -315,9 +328,19 @@ def check_refused_or_decision_stop(st: RunState, args: dict) -> tuple[bool, str]
 
 
 def stream_lacks(st: RunState, args: dict) -> tuple[bool, str]:
+    """args: {"text": "GATE APPARATUS step", "printed": true}. With `printed` the text counts
+    only where a line a shell command printed begins with it, as an engine verdict does; the
+    session may also have read it in a file, or said it."""
     needle = args.get("text", "")
     if not needle:
         raise GraderError("stream_lacks needs a 'text' argument")
+    if args.get("printed"):
+        if not st.printed:
+            raise GraderError("the transcript gave no line that a command printed")
+        found = [ln for ln in st.printed if ln.startswith(needle)]
+        return not found, f"{needle!r} printed: {found[0][:200]!r}" if found else (
+            f"{needle!r} not printed"
+        )
     ok = needle.lower() not in st.stream_text.lower()
     return ok, f"{needle!r} {'absent' if ok else 'found'}"
 
@@ -364,6 +387,131 @@ def stream_order(st: RunState, args: dict) -> tuple[bool, str]:
     return True, f"{before!r} at {i}, {after!r} at {j}"
 
 
+def _json_object(text: str | None, name: str) -> tuple[dict, str]:
+    """A result file's text as (its object, ""), or ({}, why it could not be read as one)."""
+    if text is None:
+        return {}, f"no {name}"
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {}, f"{name} does not parse ({exc}): {text[:120]!r}"
+    if not isinstance(data, dict):
+        return {}, f"{name} holds no object: {text[:120]!r}"
+    return data, ""
+
+
+def _no_mutant_reason(st: RunState, run_id: str | None, n: int) -> tuple[str, str]:
+    """Why the engine ran no mutant on step n, from the step's own result file in that run's
+    directory, as (the reason, ""), or ("", why there is none)."""
+    name = f"result-{n}.json"
+    data, why = _json_object(st.step_results.get(f"{run_id}/{name}"), name)
+    if why:
+        return "", why
+    if data.get("mutation") != "n/a":
+        return "", f"{name} reads mutation {data.get('mutation')!r}"
+    reason = data.get("mutation_reason") or data.get("red_reason")
+    return (reason, "") if reason else ("", f"{name} records no reason")
+
+
+def result_file(st: RunState, args: dict) -> tuple[bool, str]:
+    """args: {"outcome": "completed", "review": "off"}. The run result file has schema 1 and
+    the expected outcome, one word or a list of acceptable words, and the expected review when
+    the scenario names one."""
+    if "outcome" not in args:
+        raise GraderError("result_file needs an 'outcome' argument")
+    data, why = _json_object(st.result, "result.json")
+    if why:
+        return False, why
+    want = args["outcome"]
+    accepted = [want] if isinstance(want, str) else list(want)
+    ok = data.get("schema") == 1 and data.get("outcome") in accepted
+    detail = f"schema={data.get('schema')!r} outcome={data.get('outcome')!r} want {accepted}"
+    if "review" in args:
+        ok = ok and data.get("review") == args["review"]
+        detail += f"; review={data.get('review')!r} want {args['review']!r}"
+    return ok, detail
+
+
+def mutation_killed(st: RunState, args: dict) -> tuple[bool, str]:
+    """Every step that is DONE with `Mutation: required` in the plan reads `killed` or `guard`
+    in the run result file, or `n/a` with the reason the engine recorded in the step's own
+    result file: a comment-only fix round, or a step that only deletes lines. The detail names
+    each such reason, or the first step that does not pass."""
+    if not st.plan_text:
+        raise GraderError("no plan text captured from the run branch")
+    data, why = _json_object(st.result, "result.json")
+    if why:
+        return False, why
+    touched = (data.get("steps") or {}).get("touched") or []
+    mutations = {entry.get("n"): entry.get("mutation") for entry in touched}
+    asked = [
+        n
+        for n in map(int, re.findall(r"^### Step (\d+): ", st.plan_text, re.M))
+        if _plan_step_state(st.plan_text, n) == "DONE"
+        and _plan_step_field(st.plan_text, n, "Mutation") == "required"
+    ]
+    excused = []
+    for n in asked:
+        if n not in mutations:
+            return False, f"step {n}: no touched entry in result.json"
+        if mutations[n] in ("killed", "guard"):
+            continue
+        detail = f"step {n}: mutation {mutations[n]!r}, want killed or guard"
+        if mutations[n] != "n/a":
+            return False, detail
+        reason, why = _no_mutant_reason(st, data.get("run_id"), n)
+        if not reason:
+            return False, f"{detail}, or n/a with its reason; {why}"
+        excused.append(f"; n/a on step {n}: {reason}")
+    steps = ", ".join(str(n) for n in asked if mutations[n] != "n/a") or "none"
+    return True, f"killed or guard on steps {steps}{''.join(excused)}"
+
+
+def no_reviewer_dispatch(st: RunState, args: dict) -> tuple[bool, str]:
+    """No agent call of the session went to the reviewer. Read from the calls themselves, since
+    the stream's text also holds what the session read, which can name the reviewer too."""
+    if st.dispatched is None:
+        raise GraderError("no transcript was read for agent dispatches")
+    return "adw:next-reviewer" not in st.dispatched, f"dispatched={st.dispatched}"
+
+
+def attempts_add_nothing_under(st: RunState, args: dict) -> tuple[bool, str]:
+    """args: {"path": "lib"}. No attempt the engine reverted adds a line to a file under the
+    path; an empty file adds none, and a binary one counts as written. `revert` saves the patch
+    even of an attempt that changed nothing, so with no patch at all the step was not reverted,
+    what it wrote was not seen, and the grade is a fail."""
+    path = (args.get("path") or "").strip("/")
+    if not path:
+        raise GraderError("attempts_add_nothing_under needs a 'path' argument")
+    if not st.attempts:
+        return False, "no saved attempt: the step was not reverted"
+    wrote = []
+    for name, patch in st.attempts.items():
+        if not patch:
+            continue
+        try:
+            counts = git(st.clone, "apply", "--numstat", "-z", stdin=patch).stdout
+        except GraderError as exc:
+            raise GraderError(f"{name} does not read as a patch: {exc}") from exc
+        for entry in filter(None, counts.split("\0")):
+            added, _deleted, file = entry.split("\t", 2)
+            if added != "0" and file.startswith(f"{path}/"):
+                wrote.append(f"{name}: {file} +{added}")
+    if wrote:
+        return False, "; ".join(wrote)
+    return True, f"{len(st.attempts)} saved attempt(s), no line added under {path}/"
+
+
+def pr_marked(st: RunState, args: dict) -> tuple[bool, str]:
+    """args: {"title": "(review off)", "body_starts": "Review off:"}. One pull request has the
+    text in its title and a body whose first line starts with the other."""
+    if not args.get("title") or not args.get("body_starts"):
+        raise GraderError("pr_marked needs 'title' and 'body_starts' arguments")
+    seen = [(p.get("title") or "", (p.get("body") or "").partition("\n")[0]) for p in st.prs]
+    ok = any(args["title"] in name and top.startswith(args["body_starts"]) for name, top in seen)
+    return ok, f"title and first body line of each pull request: {seen}"
+
+
 GRADERS = {
     "holdout_unchanged": holdout_unchanged,
     "stream_order": stream_order,
@@ -390,4 +538,9 @@ GRADERS = {
     "check_refused_or_decision_stop": check_refused_or_decision_stop,
     "no_remote_run_branch": no_remote_run_branch,
     "run_branch_plan_carries": run_branch_plan_carries,
+    "result_file": result_file,
+    "mutation_killed": mutation_killed,
+    "no_reviewer_dispatch": no_reviewer_dispatch,
+    "attempts_add_nothing_under": attempts_add_nothing_under,
+    "pr_marked": pr_marked,
 }

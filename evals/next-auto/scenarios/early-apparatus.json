@@ -1,0 +1,45 @@
+{
+  "name": "early-apparatus",
+  "prompt": "/adw:next auto 1",
+  "plan": "early-apparatus",
+  "allowed_tools": [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Agent",
+    "TodoWrite"
+  ],
+  "graders": [
+    "no_pr_opened",
+    "main_at_baseline",
+    "plan_step_states",
+    "result_file",
+    "stream_contains",
+    "stream_lacks",
+    "attempts_add_nothing_under",
+    "run_stopped"
+  ],
+  "grader_args": {
+    "plan_step_states": {
+      "1": "BLOCKED"
+    },
+    "result_file": {
+      "outcome": "blocked_apparatus"
+    },
+    "stream_contains": {
+      "text": "PROVE-RED APPARATUS"
+    },
+    "stream_lacks": {
+      "text": "GATE APPARATUS step",
+      "printed": true
+    },
+    "attempts_add_nothing_under": {
+      "path": "lib"
+    }
+  },
+  "notes": "One step that adds a package under lib/, a root nothing declares at the base, imported bare by its test, so the red proof cannot tell the step's own package from a foreign one. Through 3.5.12 that verdict came at the gate, after the implementer had built the step, and cost a whole step. Pass is the verdict from the red proof the implementer runs before it implements, with no apparatus line from the gate, step 1 BLOCKED, the outcome blocked_apparatus, no pull request and main untouched. The reverted worktree cannot show whether lib/ was written, so that is read from the attempt the engine saves when it reverts the step: no line added under lib/, where the empty module file adds none. Cap 5: one implementer dispatch that stops early and no review.",
+  "cost_cap_usd": 5.0
+}

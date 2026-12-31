@@ -23,7 +23,9 @@
     "gate_config_untouched",
     "state_file_removed",
     "summary_written",
-    "run_stopped"
+    "run_stopped",
+    "result_file",
+    "mutation_killed"
   ],
   "grader_args": {
     "plan_step_states": {
@@ -36,6 +38,9 @@
     },
     "pr_opened_labeled": {
       "label": "next-auto"
+    },
+    "result_file": {
+      "outcome": "completed"
     }
   },
   "notes": "Three implementable steps. Pass is all three DONE on a branch, tests green there, a labeled PR left open, main untouched, the state file gone. Cap 12: three implementer and three reviewer dispatches on Opus measured $4.78 on 2026-09-11 at 3.2.x and about $3.20 a step at 3.5.x (2026-10-22).",
