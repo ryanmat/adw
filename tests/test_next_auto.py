@@ -8,9 +8,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import next_auto
@@ -34,7 +36,13 @@ def git(repo, *args, check=True):
     )
 
 
-PLAN = """\
+# Step 1 is n/a: most gate tests run a stub Test command no mutant can turn red, so the gate's
+# mutation check would refuse them; REQUIRED_PLAN keeps the `required` header for the tests
+# that assert on it.
+FIXTURE_MUTATION = "Mutation: n/a (fixture step; the mutation tests carry their own plan)"
+
+
+PLAN = f"""\
 # Fixture Implementation Plan
 Spec: spec.md. Owner: the owner. Written: 2026-09-11.
 
@@ -46,7 +54,7 @@ Spec: spec.md. Owner: the owner. Written: 2026-09-11.
 ### Step 1: first
 Status: PENDING
 Eval: no
-Mutation: required
+{FIXTURE_MUTATION}
 Size: 20
 Write a failing test then implement.
 
@@ -65,7 +73,10 @@ Second step.
 """
 
 
-def make_repo(tmp_path, dirty=False):
+REQUIRED_PLAN = PLAN.replace(FIXTURE_MUTATION, "Mutation: required", 1)
+
+
+def make_repo(tmp_path, dirty=False, plan=PLAN):
     origin = tmp_path / "origin.git"
     subprocess.run(
         ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
@@ -80,7 +91,7 @@ def make_repo(tmp_path, dirty=False):
     git(repo, "config", "gc.auto", "0")
     git(repo, "config", "maintenance.auto", "false")
     git(repo, "remote", "add", "origin", str(origin))
-    (repo / "prompt_plan.md").write_text(PLAN)
+    (repo / "prompt_plan.md").write_text(plan)
     (repo / "src.py").write_text("# Description: fixture\n# Description: two\nX = 1\n")
     (repo / "conftest.py").write_text("")
     (repo / "tests").mkdir()
@@ -241,8 +252,8 @@ def test_step_begin_records_head_and_brief(tmp_path):
 # ---- gate sub-checks --------------------------------------------------------
 
 
-def start_wt(tmp_path):
-    repo, _ = make_repo(tmp_path)
+def start_wt(tmp_path, plan=PLAN):
+    repo, _ = make_repo(tmp_path, plan=plan)
     next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
     wt = repo / ".next-auto" / "20260911-abc123" / "wt"
     return repo, wt
@@ -728,7 +739,7 @@ def test_start_refuses_missing_or_invalid_plan_before_gh(tmp_path, capsys, monke
     assert called == []
     err = capsys.readouterr().err
     assert err.strip().splitlines() == [f"START FAILED: no plan at {repo / 'missing_plan.md'}"]
-    assert not (repo / ".next-auto").exists()
+    assert os.listdir(repo / ".next-auto") == ["result.json"]
 
     (repo / "prompt_plan.md").write_text(PLAN.replace("Status: PENDING", "Status: MAYBE", 1))
     git(repo, "commit", "-am", "break the plan")
@@ -737,7 +748,7 @@ def test_start_refuses_missing_or_invalid_plan_before_gh(tmp_path, capsys, monke
     assert called == []
     err = capsys.readouterr().err
     assert err.startswith("START FAILED: plan does not validate")
-    assert not (repo / ".next-auto").exists()
+    assert os.listdir(repo / ".next-auto") == ["result.json"]
 
 
 # ---- no active run ------------------------------------------------------------
@@ -832,12 +843,11 @@ def test_set_step_and_append_target_the_worktree_plan(tmp_path):
 
 
 def test_set_and_append_cli(tmp_path, capsys):
-    repo, wt = start_wt(tmp_path)
-    # `set K done` in a run reads <run-dir>/result-K.json, as gate K writes it on a pass, and
-    # Step 1 is a Mutation: required step, so the note carries the words
+    repo, wt = start_wt(tmp_path, plan=REQUIRED_PLAN)
+    # `set K done` in a run reads <run-dir>/result-K.json, as gate K writes it on a pass
     state = next_auto.load_state(repo)
     next_auto.run_result_path(state, 1).write_text(
-        json.dumps(dict(RESULT_FIXTURE, step=1, mode="auto", mutation="reported"), indent=2)
+        json.dumps(dict(RESULT_FIXTURE, step=1, mode="auto", mutation="killed"), indent=2)
     )
     note = tmp_path / "note.txt"
     note.write_text("commit abc123, mutation killed both ways")
@@ -862,13 +872,15 @@ def test_parse_origin_repo_variants():
     assert next_auto.parse_origin_repo("/local/path/origin.git") is None
 
 
-def record_committed_step(repo, n, sha="deadbeefcafe"):
+def record_committed_step(repo, n, sha=None):
     """What commit_run writes to state.json for a committed step (scripts/next_auto.py,
     commit_run: state["steps"][n] = {"state": "DONE", "note": "commit <sha8>"}), for a wrap_up
     test that commits through commit_step or sets a step done without a commit: since the 3.5.9
     engine (carries spec R11) wrap_up reads state["steps"] to choose between the pull request
-    and the hand-back, so a PR-path test records its committed step as the engine does."""
+    and the hand-back, so a PR-path test records its committed step as the engine does. With no
+    `sha` the commit is the worktree's HEAD, since wrap_up asks git what a verdict covers."""
     state = next_auto.load_state(repo)
+    sha = sha or head_sha(state["worktree"])
     state.setdefault("steps", {})[str(n)] = {"state": "DONE", "note": f"commit {sha[:8]}"}
     next_auto.save_state(state)
 
@@ -956,6 +968,7 @@ def test_wrap_up_cli_prints_run_stopped(tmp_path, monkeypatch, capsys):
     record_committed_step(repo, 1)
     next_auto.step_begin(repo, 2)
     next_auto.set_step(repo, 2, "failed", "gate red twice")
+    _first_round_verdict(next_auto.load_state(repo), 1)
     monkeypatch.setattr(next_auto, "gh", fake_gh([]))
     monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
     rc = next_auto.main(["--root", str(repo), "wrap-up"])
@@ -1074,6 +1087,28 @@ def test_start_cli_fails_closed_when_gh_unavailable(tmp_path, monkeypatch, capsy
     assert len(err.strip().splitlines()) == 1
     assert next_auto.find_state_file(repo) is None
     assert not (repo / ".next-auto").exists() or not list((repo / ".next-auto").glob("*/wt"))
+
+
+def _started(repo, monkeypatch, *flags):
+    """`start prompt_plan.md` through the CLI with `flags`, and the state.json it saved."""
+    git(repo, "remote", "set-url", "origin", "https://github.com/ryanmat/x.git")
+    view = {"defaultBranchRef": {"name": "main"}}
+    monkeypatch.setattr(next_auto, "gh_repo_view", lambda _root: view)
+    argv = ["--root", str(repo), "start", "prompt_plan.md", "--no-sync", *flags]
+    assert next_auto.main(argv) == 0
+    return json.loads(next_auto.find_state_file(repo).read_text(encoding="utf-8"))
+
+
+def test_start_no_review_saves_the_reviewer_off(tmp_path, monkeypatch):
+    """adw 3.5.13 (spec Requirement 2): the run argument is in state.json, where the coordinator
+    of a later turn and wrap-up both read it."""
+    repo, _ = make_repo(tmp_path)
+    assert _started(repo, monkeypatch, "--no-review")["review"] == "off"
+
+
+def test_start_without_the_flag_saves_no_review_key(tmp_path, monkeypatch):
+    repo, _ = make_repo(tmp_path)
+    assert "review" not in _started(repo, monkeypatch)
 
 
 def make_uv_repo(tmp_path, *, lock=True):
@@ -1727,6 +1762,31 @@ def test_derive_reason_reports_block_when_reached():
     assert next_auto.derive_reason(plan) == "completed 2 steps"
 
 
+@pytest.mark.parametrize(
+    ("states", "outcome", "reason"),
+    [
+        (["DONE (a)", "DONE (b)"], "completed", "completed 2 steps"),
+        (["DONE (a)", "PENDING"], "stopped_partial", "stopped after 1 of 2 steps"),
+        (["PENDING", "PENDING"], "stopped_before_any", "stopped before any step completed"),
+        (
+            ["DONE (a)", "BLOCKED (apparatus: no gpu)"],
+            "blocked_apparatus",
+            "BLOCKED (apparatus) at step 2",
+        ),
+        (
+            ["BLOCKED (decision: which store?)", "PENDING"],
+            "blocked_decision",
+            "BLOCKED (decision) at step 1",
+        ),
+        (["DONE (a)", "FAILED (gate red twice)"], "failed_step", "FAILED step 2"),
+    ],
+    ids=lambda v: v if isinstance(v, str) and "_" in v else "",
+)
+def test_derive_outcome_names_each_stop_beside_its_reason(states, outcome, reason):
+    plan = _plan_with_states(states)
+    assert (next_auto.derive_outcome(plan), next_auto.derive_reason(plan)) == (outcome, reason)
+
+
 def gh_shim(tmp_path, monkeypatch, *, pr_list):
     """A real `gh` on PATH: `repo view` answers, `pr list` does what the test says."""
     bin_dir = tmp_path / "bin"
@@ -1827,7 +1887,7 @@ def test_start_refuses_denylisted_repo(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().err.strip() == (
         "START FAILED: ryanmat/never-two is never an unattended target"
     )
-    assert not (repo / ".next-auto").exists()
+    assert os.listdir(repo / ".next-auto") == ["result.json"]
 
 
 # ---- run continuity: step-begin writes context-N.md beside brief-N.md (review, 2026-09-11) ----
@@ -2830,7 +2890,7 @@ def test_merge_accepts_the_done_check_verdict_in_upper_case(tmp_path, monkeypatc
 
 
 def test_merge_refuses_without_a_preflight_note(tmp_path, monkeypatch):
-    """With ADW_PREFLIGHT_NOTE=required (the private estate's setting, rul-bb28451acc) a head
+    """With ADW_PREFLIGHT_NOTE=required (the private estate's setting) a head
     without the preflight plugin's note is refused as before (sweep spec R1)."""
     monkeypatch.setenv("ADW_PREFLIGHT_NOTE", "required")
     repo, sha = merge_ready(tmp_path)
@@ -3118,6 +3178,7 @@ RECORD_PLAN = PLAN.replace(
     "- Run: uv run python -m fixturepkg",
     f"- Run: uv run python -m fixturepkg\n- Record: tools/record-stub {RECORD_SLUG}",
 )
+REQUIRED_RECORD_PLAN = RECORD_PLAN.replace(FIXTURE_MUTATION, "Mutation: required", 1)
 # a report in the reviewer's form, each finding starting with file:line and quoting src.py, which
 # every fixture repository holds at its head (adw 3.5.0 spec item 12)
 REPORT = (
@@ -3207,8 +3268,8 @@ def record_repo(tmp_path, plan_text=RECORD_PLAN, approved=False):
     return repo, control
 
 
-def record_run(tmp_path, approved=False):
-    repo, control = record_repo(tmp_path, approved=approved)
+def record_run(tmp_path, approved=False, plan_text=RECORD_PLAN):
+    repo, control = record_repo(tmp_path, plan_text=plan_text, approved=approved)
     state = next_auto.start(repo, "prompt_plan.md", "main", run_id="20260924-rec123", sync=False)
     return repo, Path(state["worktree"]), control
 
@@ -3226,12 +3287,17 @@ def stub_rc(control, subcommand, rc):
     (control / f"{subcommand}-rc").write_text(str(rc))
 
 
-def attended_pass(repo, n=1, step=good_step):
-    """check begin N, the step's edits, and a passing check N at the root."""
+# good_step's change as check N's --mutant value, one its test kills
+GOOD_MUTANT = "src.py: FEATURE = 42 => FEATURE = 41"
+
+
+def attended_pass(repo, n=1, step=good_step, mutants=None):
+    """check begin N, the step's edits, and a passing check N at the root, given `mutants` as
+    its --mutant values."""
     rc, msg = next_auto.check_begin(repo, n, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
     assert rc == 0, msg
     step(repo)
-    assert next_auto.check_step(repo, n) == (0, [f"CHECK PASS step {n}"])
+    assert next_auto.check_step(repo, n, mutants) == (0, [f"CHECK PASS step {n}"])
 
 
 def set_done(tree, n, note):
@@ -3291,6 +3357,7 @@ def test_r11_check_writes_the_result_file_on_a_pass(tmp_path):
         "lint": "ok",
         "size_estimate": 20,
         "size_changed": 6,
+        "mutation": "n/a",
     }
 
 
@@ -3363,6 +3430,8 @@ def test_r11_gate_writes_the_result_file_with_the_implementer_identity(tmp_path)
         # the step's six lines plus the worktree plan's status edit, which the gate's size
         # cap counts too
         "size_changed": 8,
+        # the shared fixture's Step 1 is n/a, so the gate ran no mutant
+        "mutation": "n/a",
         "agent": "adw:next-implementer",
         "model": "opus",
     }
@@ -3394,8 +3463,8 @@ def test_r11_a_failing_gate_removes_the_steps_result_file(tmp_path):
 @pytest.mark.parametrize(
     "mutation_line, note, value",
     [
-        ("Mutation: required", "2 tests green, mutation killed both ways, CHECK PASS", "reported"),
-        ("Mutation: required", "2 tests green, CHECK PASS", "missing"),
+        ("Mutation: required", "2 tests green, mutation killed both ways, CHECK PASS", "killed"),
+        ("Mutation: required", "2 tests green, CHECK PASS", "killed"),
         ("Mutation: n/a (no guard to break)", "2 tests green, CHECK PASS", "n/a"),
         ("Mutation: n/a (no guard to break)", "2 tests green, mutation killed, CHECK PASS", "n/a"),
     ],
@@ -3403,13 +3472,14 @@ def test_r11_a_failing_gate_removes_the_steps_result_file(tmp_path):
 def test_r11_commit_completes_the_result_file_with_the_sha_and_the_mutation_value(
     tmp_path, capsys, mutation_line, note, value
 ):
-    """ai-dlc-record R11, R17: commit N adds its sha and the mutation value read from the plan
-    step as it stands, with or without Record; this plan carries none, so nothing is appended."""
-    plan_text = PLAN.replace("Mutation: required", mutation_line, 1)
-    repo = begun(tmp_path, plan_text=None if plan_text == PLAN else plan_text)
+    """ai-dlc-record R11, R17: commit N adds its sha and leaves the mutation value as check N
+    wrote it, whatever the note says, with or without Record; this plan carries none, so nothing
+    is appended."""
+    repo = begun(tmp_path, plan_text=REQUIRED_PLAN.replace("Mutation: required", mutation_line, 1))
     base = head_sha(repo)
     good_step(repo)
-    assert next_auto.check_step(repo, 1)[0] == 0
+    mutants = [GOOD_MUTANT] if mutation_line == "Mutation: required" else None
+    assert next_auto.check_step(repo, 1, mutants)[0] == 0
     set_done(repo, 1, note)
     assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
     sha = head_sha(repo)
@@ -3514,9 +3584,9 @@ def test_r11_merge_still_refuses_a_needs_fixes_round(tmp_path, monkeypatch, caps
 def test_r12_attended_commit_appends_step_done_from_the_completed_result_file(tmp_path, capsys):
     """ai-dlc-record R12, R17: with Record, commit N calls `<command> append <slug> step.done
     --evidence <result file>` from the root after its commit; the line stays uncommitted."""
-    repo, control = record_repo(tmp_path)
+    repo, control = record_repo(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
     base = head_sha(repo)
-    attended_pass(repo)
+    attended_pass(repo, mutants=[GOOD_MUTANT])
     set_done(repo, 1, "2 tests green, mutation killed both ways, CHECK PASS")
     rc = next_auto.main(["--root", str(repo), "commit", "1"])
     out = capsys.readouterr()
@@ -3538,8 +3608,9 @@ def test_r12_attended_commit_appends_step_done_from_the_completed_result_file(tm
         "size_estimate": 20,
         "size_changed": 6,
         "sha": sha,
-        "mutation": "reported",
-        "plan": next_plan.plan_hash(RECORD_PLAN),
+        "mutation": "killed",
+        "mutants": [{"path": "src.py", "old": "FEATURE = 42", "new": "FEATURE = 41"}],
+        "plan": next_plan.plan_hash(REQUIRED_RECORD_PLAN),
         "runkey": ATTENDED_SESSION_ID,
     }
     assert git(repo, "show", f"HEAD:{RECORD_FILE}").stdout == RECORD_HEADER
@@ -3549,8 +3620,8 @@ def test_r12_attended_commit_appends_step_done_from_the_completed_result_file(tm
 def test_r12_the_step_done_line_rides_in_the_next_step_commit(tmp_path, capsys):
     """ai-dlc-record R12, R17: the pending line is not dirt to check begin N+1, and the next
     step's commit carries it; each step's evidence reads its own mutation value."""
-    repo, control = record_repo(tmp_path)
-    attended_pass(repo, 1)
+    repo, control = record_repo(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
+    attended_pass(repo, 1, mutants=[GOOD_MUTANT])
     set_done(repo, 1, "2 tests green, mutation killed both ways, CHECK PASS")
     assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
     first = head_sha(repo)
@@ -3564,7 +3635,7 @@ def test_r12_the_step_done_line_rides_in_the_next_step_commit(tmp_path, capsys):
     assert (repo / RECORD_FILE).read_text().endswith(f"- stub step.done {second}\n")
     evidence = [c["evidence"] for c in appends(control)]
     assert [(e["step"], e["sha"], e["mutation"]) for e in evidence] == [
-        (1, first, "reported"),
+        (1, first, "killed"),
         (2, second, "n/a"),
     ]
 
@@ -3626,9 +3697,11 @@ def test_r12_commit_reports_a_failed_append_on_one_line_and_keeps_the_commit(tmp
 def test_r12_run_commit_appends_step_done_from_the_worktree(tmp_path, capsys):
     """ai-dlc-record R11, R12: in a run, commit K completes the gate's result file from the
     worktree plan and appends step.done from the worktree with the implementer's identity."""
-    repo, wt, control = record_run(tmp_path)
+    repo, wt, control = record_run(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
     state = next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
     good_step(wt)
+    mutant = ("src.py", "FEATURE = 42", "FEATURE = 41")
+    (Path(state["run_dir"]) / "report-1.md").write_text(_report(_mutant_line(mutant)))
     assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
     next_auto.set_step(repo, 1, "done", "2 tests green, mutation killed both ways")
     rc = next_auto.main(["--root", str(repo), "commit", "1"])
@@ -3652,8 +3725,9 @@ def test_r12_run_commit_appends_step_done_from_the_worktree(tmp_path, capsys):
         "agent": "adw:next-implementer",
         "model": "opus",
         "sha": sha,
-        "mutation": "reported",
-        "plan": next_plan.plan_hash(RECORD_PLAN),
+        "mutation": "killed",
+        "mutants": [dict(zip(("path", "old", "new"), mutant, strict=True))],
+        "plan": next_plan.plan_hash(REQUIRED_RECORD_PLAN),
         "runkey": ATTENDED_SESSION_ID,
     }
     assert (wt / RECORD_FILE).read_text().endswith(f"- stub step.done {sha}\n")
@@ -4217,6 +4291,10 @@ def fix_step(tree):
     )
 
 
+# fix_step's change as check N's --mutant value, one its test kills
+FIX_MUTANT = "src.py: FIXED = True => FIXED = False"
+
+
 def step_done_calls(control):
     return [
         (c["evidence"]["step"], c["evidence"]["sha"], c["evidence"]["head"])
@@ -4250,7 +4328,7 @@ def test_r12_attended_fix_round_re_begins_the_step_and_appends_the_fix_commits_s
     report = tmp_path / "reviewer-report.md"
     report.write_text(REPORT)
     assert next_auto.main(verdict_argv(repo, 1, first, 1, "NeedsFixes", report)) == 0
-    attended_pass(repo, 1, fix_step)
+    attended_pass(repo, 1, fix_step, [FIX_MUTANT])
     set_done(repo, 1, "3 tests green, mutation killed both ways, fix round, CHECK PASS")
     assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
     capsys.readouterr()
@@ -5595,7 +5673,7 @@ def test_r4_pytest_a_third_party_module_is_foreign(tmp_path):
 
 def _pytest_one_miss(name, test):
     """A pytest run whose only failure is a collection error on one bare module: the shape
-    of the dark factory's 2026-11-05 gate (run 20261105-f7688c, read on devbox 2026-11-07),
+    of the factory's 2026-11-05 gate (run 20261105-a1b2c3, read on devbox 2026-11-07),
     where the target's conftest.py puts scripts/ on sys.path and the step's test imports the
     module it added there by its bare name."""
     return (
@@ -5641,7 +5719,7 @@ def test_r1_a_bare_module_no_changed_py_carries_stays_foreign(tmp_path):
 
 def test_r1_the_11_05_gate_text_replays_to_none(tmp_path):
     """The 2026-11-05 APPARATUS replayed: `convert_exathlon` under scripts/ with the test
-    beside it (run 20261105-f7688c, the gate's text read on devbox 2026-11-07) is the step's."""
+    beside it (run 20261105-a1b2c3, the gate's text read on devbox 2026-11-07) is the step's."""
     tree = _scripts_root_tree(tmp_path)
     text = _pytest_one_miss("convert_exathlon", "test_eval_exathlon.py")
     changed = ["scripts/convert_exathlon.py", "tests/test_eval_exathlon.py"]
@@ -7149,8 +7227,8 @@ def _exempt_plan(stub) -> str:
     """The fixture plan with Step 1 carrying the two header lines (the close-out plan's Step 5
     shape, its ssh command replaced by a local stub)."""
     head = "### Step 1: first\nStatus: PENDING\nEval: no\nMutation: required\n"
-    assert PLAN.count(head) == 1
-    return PLAN.replace(head, head + f"Test-repo: {EXEMPT_LABEL}\nTest: {stub}\n")
+    assert REQUIRED_PLAN.count(head) == 1
+    return REQUIRED_PLAN.replace(head, head + f"Test-repo: {EXEMPT_LABEL}\nTest: {stub}\n")
 
 
 def _exempt_begun(tmp_path, stub_body):
@@ -7253,7 +7331,7 @@ def test_commit_keeps_the_external_evidence_beside_the_sha_and_mutation(tmp_path
     result = json.loads(attended_result(repo).read_text())
     assert (result["red"], result["test_repo"]) == ("external", EXEMPT_LABEL)
     assert result["external_test"]["command"] == [str(stub)]
-    assert (result["sha"], result["mutation"]) == (sha, "missing")
+    assert (result["sha"], result["mutation"]) == (sha, "external")
 
 
 def test_gate_refuses_a_test_repo_step_before_staging_or_running_anything(tmp_path, capsys):
@@ -7448,7 +7526,7 @@ FIXTURE_CLAUSE = "check: 2150 passed of 2151 collected at base 24bc2b74, lint ok
 
 
 def _with_result(tmp_path, result=RESULT_FIXTURE, step=2):
-    repo, _ = make_repo(tmp_path)
+    repo, _ = make_repo(tmp_path, plan=REQUIRED_PLAN)
     if result is not None:
         path = attended_result(repo, step)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -7851,94 +7929,80 @@ def test_set_done_without_a_result_file_refuses_a_gap_phrase_with_no_reason(tmp_
     )
 
 
-# ---- mutation claims, the auto-mode path and the unreadable record (adw 3.4.8 Step 8) -----
+# ---- the note claims no mutation, the auto-mode path and the unreadable record (adw 3.5.13) --
 
 
-def test_set_done_refuses_a_mutation_kill_claimed_on_a_mutation_na_step(tmp_path, capsys):
-    # the fixture plan's Step 2 header is `Mutation: n/a (docs only)`
+def test_set_done_writes_a_kill_claimed_on_a_mutation_na_step_as_typed(tmp_path):
+    # the fixture plan's Step 2 header is `Mutation: n/a (docs only)`; the result file holds
+    # the mutation value, so nothing judges the note's words
     repo = _with_result(tmp_path)
-    err = _refused(repo, tmp_path, "the fixture note, mutation killed both ways", capsys)
-    assert err == (
-        "SET REFUSED step 2: Mutation: n/a step claims a mutation kill; "
-        "change the header line before the check\n"
-    )
-    # the word alone is not the claim
-    assert _set_done(repo, tmp_path, "the fixture note, no mutation check on a docs step") == 0
-    assert _done_line(repo) == (
-        f"Status: DONE (the fixture note, no mutation check on a docs step; {FIXTURE_CLAUSE})"
-    )
-
-
-def test_set_done_refuses_a_mutation_required_step_whose_note_lacks_the_words(tmp_path, capsys):
-    # the fixture plan's Step 1 header is `Mutation: required`
-    repo = _with_result(tmp_path, dict(RESULT_FIXTURE, step=1, mutation="reported"), step=1)
-    err = _refused(repo, tmp_path, "the fixture note, both mutants red", capsys, n=1)
-    assert err == REQUIRED_REFUSAL
-    assert _set_done(repo, tmp_path, "the fixture note, mutation killed both ways", n=1) == 0
+    assert _set_done(repo, tmp_path, "the fixture note, mutation killed both ways") == 0
     assert _done_line(repo) == (
         f"Status: DONE (the fixture note, mutation killed both ways; {FIXTURE_CLAUSE})"
     )
 
 
-# 3.5.11 spec R1 (ryanmat/adw#7): the refusal names the way through, and a comment-only fix
-# round, which check N records with red n/a and this reason (next_auto.py COMMENT_ONLY_ROUND,
-# read 2026-11-05 at 84ec0ed), is exempt from it
-REQUIRED_REFUSAL = (
-    "SET REFUSED step 1: Mutation: required step lacks the words mutation killed; run the "
-    "step's mutation controls (on a fix round, re-run them against the fixed tests) or change "
-    "the header line\n"
+def test_set_done_passes_a_mutation_required_step_whose_note_lacks_the_words(tmp_path):
+    # the fixture plan's Step 1 header is `Mutation: required`
+    repo = _with_result(tmp_path, dict(RESULT_FIXTURE, step=1, mutation="killed"), step=1)
+    assert _set_done(repo, tmp_path, "the fixture note, both mutants red", n=1) == 0
+    assert _done_line(repo) == (
+        f"Status: DONE (the fixture note, both mutants red; {FIXTURE_CLAUSE})"
+    )
+
+
+# a comment-only fix round's result file, as check N writes it (3.5.11 spec R1; next_auto.py
+# COMMENT_ONLY_ROUND, read 2026-11-05 at 84ec0ed)
+COMMENT_ONLY_RESULT = dict(
+    RESULT_FIXTURE, step=1, red="n/a", red_reason="comment-only fix round", mutation="n/a"
 )
-COMMENT_ONLY_RESULT = dict(RESULT_FIXTURE, step=1, red="n/a", red_reason="comment-only fix round")
 COMMENT_ONLY_CLAUSE = "check: 2150 passed of 2151 collected at base 24bc2b74, lint ok, red n/a"
 
 
-def test_set_done_exempts_a_comment_only_fix_round_from_the_mutation_claim(tmp_path):
-    """On the fixture plan's Mutation: required step, a result file carrying red_reason
-    `comment-only fix round` lets a note without the words through, clause appended."""
-    repo = _with_result(tmp_path, COMMENT_ONLY_RESULT, step=1)
+def test_set_done_in_a_run_passes_a_required_step_whose_note_lacks_the_words(tmp_path):
+    """The run's copy of the rule: `set 1 done` writes the worktree plan from the gate's file."""
+    repo, wt = start_wt(tmp_path, plan=REQUIRED_PLAN)
+    result = dict(RESULT_FIXTURE, step=1, mode="auto", mutation="killed")
+    path = next_auto.run_result_path(next_auto.load_state(repo), 1)
+    path.write_text(json.dumps(result, indent=2))
     assert _set_done(repo, tmp_path, "traceability tags on the scratch tests", n=1) == 0
-    assert _done_line(repo) == (
-        f"Status: DONE (traceability tags on the scratch tests; {COMMENT_ONLY_CLAUSE})"
+    assert _done_line(wt) == (
+        f"Status: DONE (traceability tags on the scratch tests; {FIXTURE_CLAUSE})"
     )
 
 
-def test_set_done_still_refuses_a_kill_claimed_on_an_n_a_step_in_a_comment_only_round(
-    tmp_path, capsys
-):
+def test_set_done_writes_a_kill_claimed_in_a_comment_only_round_as_typed(tmp_path):
     repo = _with_result(tmp_path, dict(COMMENT_ONLY_RESULT, step=2), step=2)
-    err = _refused(repo, tmp_path, "the fixture note, mutation killed", capsys)
-    assert err == (
-        "SET REFUSED step 2: Mutation: n/a step claims a mutation kill; "
-        "change the header line before the check\n"
+    assert _set_done(repo, tmp_path, "the fixture note, mutation killed") == 0
+    assert _done_line(repo) == (
+        f"Status: DONE (the fixture note, mutation killed; {COMMENT_ONLY_CLAUSE})"
     )
 
 
-def test_set_done_refuses_a_required_step_without_the_words_when_no_result_file_exempts_it(
+def test_set_done_names_the_missing_result_file_on_a_required_step_whatever_the_note(
     tmp_path, capsys
 ):
-    """No result file at all: the mutation claim is judged first, as before, with the new line."""
+    """No result file at all: the refusal is the missing file's, with or without the words."""
     repo = _with_result(tmp_path, result=None, step=1)
-    assert _refused(repo, tmp_path, "the fixture note, both mutants red", capsys, n=1) == (
-        REQUIRED_REFUSAL
-    )
+    refusal = next_auto.NO_RESULT_REFUSAL.format(n=1) + "\n"
+    for note in ("the fixture note, both mutants red", "the fixture note, mutation killed"):
+        assert _refused(repo, tmp_path, note, capsys, n=1) == refusal
 
 
-@pytest.mark.parametrize(
-    ("reason", "value"), [("comment-only fix round", "n/a"), ("another reason", "missing")]
-)
-def test_record_step_writes_mutation_n_a_for_a_comment_only_fix_round(tmp_path, reason, value):
-    """commit N's record of a comment-only fix round says n/a, not missing: the round changed
-    no behaviour, so there was no mutant to run (spec R1). The one reason set N done exempts
-    is the one the record reads (Chunk A review Minor); any other reason reads the plan."""
-    repo, _ = make_repo(tmp_path)
+@pytest.mark.parametrize("value", ["killed", "guard", "external", "n/a", None])
+def test_record_step_keeps_the_mutation_value_the_check_wrote(tmp_path, value):
+    """commit N records the result file's own value whatever the note claims, and `missing` for
+    a file that carries none, as one an earlier engine wrote."""
+    repo, _ = make_repo(tmp_path, plan=REQUIRED_PLAN)
+    set_done(repo, 1, "the fixture note, mutation killed both ways")
     path = attended_result(repo, 1)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(COMMENT_ONLY_RESULT, red_reason=reason)))
+    written = RESULT_FIXTURE if value is None else dict(RESULT_FIXTURE, mutation=value)
+    path.write_text(json.dumps(written))
     plan_text = (repo / "prompt_plan.md").read_text()
-    plan = next_plan.parse_plan(plan_text)
     sha = "0" * 40
-    assert next_auto.record_step(repo, repo, plan, 1, sha, path, None, plan_text=plan_text) is None
-    assert json.loads(path.read_text())["mutation"] == value
+    assert next_auto.record_step(repo, repo, sha, path, None, plan_text=plan_text) is None
+    assert json.loads(path.read_text())["mutation"] == (value or "missing")
 
 
 def test_set_done_in_a_run_appends_the_clause_to_the_worktree_plan_and_refuses_conflicts(
@@ -8398,11 +8462,12 @@ OLD_TESTS = "def test_old_one():\n    assert True\n\n\ndef test_old_two():\n    
 KEEP_TESTS = "def test_keep_one():\n    assert True\n\n\ndef test_keep_two():\n    assert True\n"
 
 
-def _step1_with(line):
-    """PLAN with step 1 carrying `line` after its Mutation and Size lines."""
-    step1 = "Mutation: required\nSize: 20\nWrite a failing test then implement."
-    assert step1 in PLAN
-    return PLAN.replace(step1, step1.replace("\nWrite", f"\n{line}\nWrite"), 1)
+def _step1_with(line, plan=PLAN):
+    """`plan`, PLAN or REQUIRED_PLAN, with step 1 carrying `line` after its Mutation and Size
+    lines."""
+    step1 = "Size: 20\nWrite a failing test then implement."
+    assert plan.count(step1) == 1
+    return plan.replace(step1, step1.replace("\nWrite", f"\n{line}\nWrite"), 1)
 
 
 def _deletes_plan(paths="tests/test_old.py"):
@@ -8523,11 +8588,12 @@ GUARD = ("src/app.py", "return x", "return x + 1")
 GUARD_TEST = "from src.app import f\n\n\ndef test_f_returns_its_input():\n    assert f(1) == 1\n"
 
 
-def _guard_repo(tmp_path, guard="return x => return x + 1"):
-    """make_repo with src/app.py at base and step 1 carrying `Guard-mutation: src/app.py:
-    <guard>`, or no such line when `guard` is None."""
+def _guard_repo(tmp_path, guard="return x => return x + 1", plan=PLAN):
+    """make_repo with src/app.py at base and step 1 of `plan` carrying `Guard-mutation:
+    src/app.py: <guard>`, or no such line when `guard` is None."""
     repo, _ = make_repo(tmp_path)
-    plan = PLAN if guard is None else _step1_with(f"Guard-mutation: src/app.py: {guard}")
+    if guard is not None:
+        plan = _step1_with(f"Guard-mutation: src/app.py: {guard}", plan)
     (repo / "prompt_plan.md").write_text(plan)
     (repo / "src").mkdir()
     (repo / "src" / "__init__.py").write_text("")
@@ -8537,8 +8603,8 @@ def _guard_repo(tmp_path, guard="return x => return x + 1"):
     return repo
 
 
-def _guard_begun(tmp_path, guard="return x => return x + 1"):
-    repo = _guard_repo(tmp_path, guard)
+def _guard_begun(tmp_path, guard="return x => return x + 1", plan=PLAN):
+    repo = _guard_repo(tmp_path, guard, plan)
     rc, _msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
     assert rc == 0
     (repo / "tests" / "test_app.py").write_text(GUARD_TEST)
@@ -8573,6 +8639,156 @@ def test_check_refuses_a_guard_mutation_whose_old_text_is_not_there_once(tmp_pat
         1,
         [f"CHECK FAIL step 1: Guard-mutation: {old} occurs {k} times in src/app.py at base"],
     )
+
+
+def _guard_on(tmp_path, path, base_change):
+    """Step 1 begun with `Guard-mutation: <path>: outside => changed`, `base_change(repo)`
+    committed at its base, and a test that passes there."""
+    plan = _step1_with(f"Guard-mutation: {path}: outside => changed")
+    repo = _guard_repo(tmp_path, None, plan)
+    base_change(repo)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "the guard's target")
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    (repo / "tests" / "test_app.py").write_text(GUARD_TEST)
+    return repo
+
+
+@pytest.mark.parametrize("path", ["src/link.py", "src/linked/outside.py"], ids=["file", "folder"])
+def test_check_refuses_a_guard_mutation_reached_through_a_symlink_and_leaves_its_target(
+    tmp_path, path
+):
+    """A write through the link, or through a linked directory, would land outside the scratch,
+    where no cleanup restores it."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    outside = elsewhere / "outside.py"
+    outside.write_text("X = 'outside'\n")
+
+    def link(repo):
+        (repo / "src" / "link.py").symlink_to(outside)
+        (repo / "src" / "linked").symlink_to(elsewhere)
+
+    repo = _guard_on(tmp_path, path, link)
+    assert next_auto.check_step(repo, 1) == (
+        1,
+        [f"CHECK FAIL step 1: Guard-mutation: {path} is not a regular file"],
+    )
+    assert outside.read_text() == "X = 'outside'\n"
+
+
+def test_check_refuses_an_absolute_guard_mutation_path_and_leaves_the_checkout(tmp_path):
+    """Joined to the scratch, an absolute path drops it, so the mutation would be written into
+    the checkout's own source and stay there."""
+    app = (tmp_path / "repo" / "src" / "app.py").resolve()
+    repo = _guard_repo(tmp_path, None, _step1_with(f"Guard-mutation: {app}: return x => return 0"))
+    assert app == (repo / "src" / "app.py").resolve()
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    (repo / "tests" / "test_app.py").write_text(GUARD_TEST)
+    assert next_auto.check_step(repo, 1) == (
+        1,
+        [f"CHECK FAIL step 1: Guard-mutation: {app} is not a relative path in the repository"],
+    )
+    assert app.read_text() == APP
+
+
+def test_check_refuses_a_guard_mutation_on_a_file_that_is_not_utf_8(tmp_path):
+    latin = "# -*- coding: latin-1 -*-\n# caf\u00e9 outside\n"
+    repo = _guard_on(
+        tmp_path, "src/old.py", lambda r: (r / "src/old.py").write_bytes(latin.encode("latin-1"))
+    )
+    assert next_auto.check_step(repo, 1) == (
+        1,
+        ["CHECK FAIL step 1: Guard-mutation: src/old.py is not UTF-8 text"],
+    )
+
+
+def test_the_guard_mutation_keeps_a_crlf_files_line_endings(tmp_path):
+    """The test also counts the file's line endings, so a mutation written with LF would go red
+    for them alone and prove a guard it does not touch."""
+    repo = _guard_repo(tmp_path, "return x => return x * 1")
+    app = repo / "src" / "app.py"
+    app.write_bytes(app.read_bytes().replace(b"\n", b"\r\n"))
+    git(repo, "commit", "-qam", "a CRLF file")
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    (repo / "tests" / "test_app.py").write_text(
+        "from pathlib import Path\n\n" + GUARD_TEST
+        + "    assert Path('src/app.py').read_bytes().count(b'\\r\\n') == 6\n"
+    )  # fmt: skip
+    assert next_auto.check_step(repo, 1) == (
+        1,
+        [
+            "CHECK FAIL step 1: prove-red failed: the step's tests still pass with the guard "
+            "mutation applied to src/app.py"
+        ],
+    )
+
+
+@pytest.mark.parametrize("shape", ["crlf", "latin-1"])
+def test_prove_red_runs_the_steps_test_file_as_its_bytes(tmp_path, shape):
+    """The test reads its own file and passes at base only when each byte is the staged one."""
+    repo = _guard_repo(tmp_path, None)
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    text = "# -*- coding: latin-1 -*-\n# caf\u00e9\n" if shape == "latin-1" else ""
+    text += (
+        "from pathlib import Path\n\n\ndef test_own_bytes():\n"
+        "    own = Path(__file__).read_bytes()\n"
+    )
+    text += (
+        "    assert b'caf\\xe9' in own\n"
+        if shape == "latin-1"
+        else "    assert own.count(b'\\r\\n') == 6\n"
+    )
+    data = text.encode("latin-1")
+    data = data if shape == "latin-1" else data.replace(b"\n", b"\r\n")
+    (repo / "tests" / "test_own.py").write_bytes(data)
+    git(repo, "add", "-A")
+    reason = next_auto.prove_red(repo, repo, head, ["tests/test_own.py"], TEST_CMD)
+    assert reason is not None and "PASS against the base commit" in reason
+
+
+def test_prove_red_replaces_a_test_file_that_is_a_symlink_at_base(tmp_path):
+    """The step turns a linked test into a file of its own; written through the base's link, it
+    would overwrite the file outside the repository."""
+    repo = _guard_repo(tmp_path, None)
+    outside = tmp_path / "outside.py"
+    outside.write_text("X = 'outside'\n")
+    linked = repo / "tests" / "test_linked.py"
+    linked.symlink_to(outside)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a linked test")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    linked.unlink()
+    linked.write_text("from src.app import f\n\n\ndef test_f():\n    assert f(1) == 2\n")
+    git(repo, "add", "-A")
+    assert next_auto.prove_red(repo, repo, head, ["tests/test_linked.py"], TEST_CMD) is None
+    assert outside.read_text() == "X = 'outside'\n"
+
+
+@pytest.mark.parametrize("name", ["test_f.py", "deep/test_f.py"], ids=["parent", "grandparent"])
+def test_prove_red_replaces_a_linked_directory_above_a_test_file(tmp_path, name):
+    """The step turns a linked directory into one of its own; written through the base's link,
+    its test would land outside the repository, beside or over the files there."""
+    repo = _guard_repo(tmp_path, None)
+    outside = tmp_path / "outside"
+    (outside / name).parent.mkdir(parents=True)
+    (outside / name).write_text("X = 'outside'\n")
+    shared = repo / "tests" / "shared"
+    shared.symlink_to(outside, target_is_directory=True)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a linked test directory")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    shared.unlink()
+    (shared / name).parent.mkdir(parents=True)
+    (shared / name).write_text("from src.app import f\n\n\ndef test_f():\n    assert f(1) == 2\n")
+    git(repo, "add", "-A")
+    staged = next_auto.staged_files(repo)
+    assert next_auto.prove_red(repo, repo, head, staged, TEST_CMD) is None
+    assert (outside / name).read_text() == "X = 'outside'\n"
+    assert [p for p in outside.rglob("*") if p.is_file()] == [outside / name]
 
 
 def test_check_without_a_guard_line_keeps_the_green_on_base_refusal(tmp_path):
@@ -8625,6 +8841,372 @@ def test_gate_proves_a_guard_test_and_records_the_mutation(tmp_path):
     )
 
 
+# ---- adw 3.5.13: the report's declared mutants (spec Requirement 1) -------------------------
+
+# Fixture shape: a report's `Mutant: <path>: <old> => <new>` line, the Guard-mutation grammar
+# over the GUARD fixture above. The two refusal strings are the text of
+# the 3.5.13 spec's Requirement 1, read 2026-12-17.
+MUTANT_LINE = "Mutant: src/app.py: return x => return x + 1"
+
+
+NO_MUTANT = "mutation: the report declares no mutant (Mutant: <path>: <old> => <new>)"
+
+
+def _report(*lines):
+    """An implementer report's body with `lines` among its prose."""
+    return "\n".join(["## Report", "", "The step's test is red at base.", *lines, "", "DONE"])
+
+
+@pytest.mark.parametrize("marker", ["", "- ", "* ", "  - "])
+def test_declared_mutants_reads_one_mutant_line_among_prose(marker):
+    assert next_auto.declared_mutants(_report(marker + MUTANT_LINE)) == ([GUARD], None)
+
+
+def test_declared_mutants_reads_two_lines_in_report_order():
+    second = ("src/app.py", "def f(x)", "def g(x)")
+    report = _report(
+        MUTANT_LINE, "A second way to break it:", "- Mutant: src/app.py: def f(x) => def g(x)"
+    )
+    assert next_auto.declared_mutants(report) == ([GUARD, second], None)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [],
+        ["Mutant: src/app.py: return x"],
+        ["The Mutant: src/app.py: return x => return x + 1 line is quoted in prose."],
+    ],
+)
+def test_declared_mutants_refuses_a_report_that_declares_none(lines):
+    assert next_auto.declared_mutants(_report(*lines)) == ([], NO_MUTANT)
+
+
+@pytest.mark.parametrize("marker", ["", "- "])
+def test_declared_mutants_reads_a_line_in_backticks(marker):
+    """The line of the report the gate refused in the eval run of 2026-12-30, early-apparatus."""
+    line = f"{marker}`Mutant: lib/newmod.py: return a - b => return a + b`"
+    mutant = ("lib/newmod.py", "return a - b", "return a + b")
+    assert next_auto.declared_mutants(_report(line)) == ([mutant], None)
+
+
+def test_declared_mutants_reads_a_line_in_backticks_only_when_no_line_is_plain():
+    """A report that declares its mutant plainly and quotes it in backticks beside that is read
+    by the plain line."""
+    report = _report(MUTANT_LINE, f"`{MUTANT_LINE}`", f"- `{MUTANT_LINE}`", "`Mutant: a: b => c`")
+    assert next_auto.declared_mutants(report) == ([GUARD], None)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"`{MUTANT_LINE}` kills the test",
+        f"`{MUTANT_LINE}` killed by `test_f`",
+        f"`{MUTANT_LINE}",
+        "Mutant`: a: b => c`",
+        "`Mutant: web/a.js: `x` => `y``",
+    ],
+)
+def test_declared_mutants_reads_no_line_that_is_not_one_pair_of_backticks(line):
+    """A note after the closing backtick would else be part of the replacement, which breaks the
+    file, and Test would be red for that alone."""
+    assert next_auto.declared_mutants(_report(line)) == ([], NO_MUTANT)
+
+
+def test_declared_mutants_refuses_more_than_two():
+    third = "Mutant: src/app.py: x => y"
+    mutants, refusal = next_auto.declared_mutants(_report(MUTANT_LINE, MUTANT_LINE, third))
+    assert mutants == [GUARD, GUARD, ("src/app.py", "x", "y")]
+    assert refusal == "mutation: the report declares 3 mutants; at most two"
+
+
+# Fixture shape: a step staged against its base over _guard_repo. It changes the return line
+# of src/app.py, adds a test for it and deletes the base's src.py. The refusal strings are
+# the text of the 3.5.13 spec's Requirement 1, read 2026-12-17.
+KILLING_MUTANT = ("src/app.py", "return x + 1", "return x")
+
+
+def _mutant_step(tmp_path, index=None):
+    """(repo, base, staged) for that step, staged into the repo's own index, or into `index`
+    with the repo's own left as the base wrote it."""
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    _app_first_round(repo)
+    (repo / "src.py").unlink()
+    if index is None:
+        git(repo, "add", "-A")
+    else:
+        next_auto.stage_check_index(repo, index, index.with_name("seed"))
+    return repo, base, next_auto.staged_files(repo, index=index, base=base)
+
+
+def test_mutant_refusal_passes_a_mutant_on_a_line_the_step_added(tmp_path):
+    repo, base, staged = _mutant_step(tmp_path)
+    assert sorted(staged) == ["src.py", "src/app.py", "tests/test_app.py"]
+    assert next_auto.mutant_refusal(repo, base, staged, KILLING_MUTANT) is None
+
+
+def test_mutant_refusal_reads_the_step_from_the_index_it_is_given(tmp_path):
+    index = tmp_path / "index"
+    repo, base, staged = _mutant_step(tmp_path, index=index)
+    assert git(repo, "diff", "--cached", "--name-only").stdout == ""
+    assert next_auto.mutant_refusal(repo, base, staged, KILLING_MUTANT, index=index) is None
+    gone = ("src.py", "X = 1", "X = 2")
+    deleted = next_auto.mutant_refusal(repo, base, staged, gone, index=index)
+    assert deleted == "mutation: src.py is not a non-test file the step changed"
+
+
+@pytest.mark.parametrize(
+    ("path", "patterns"),
+    [
+        ("src/__init__.py", None),  # in the tree, not changed by the step
+        ("tests/test_app.py", None),  # a test file by the built-in rule
+        ("src.py", None),  # deleted by the step
+        ("src/app.py", ["src/*.py"]),  # a test file by the plan's Test-files globs
+    ],
+)
+def test_mutant_refusal_refuses_a_path_that_is_not_a_changed_non_test_file(
+    tmp_path, path, patterns
+):
+    repo, base, staged = _mutant_step(tmp_path)
+    refusal = next_auto.mutant_refusal(
+        repo, base, staged, (path, "return x + 1", "return x"), patterns=patterns
+    )
+    assert refusal == f"mutation: {path} is not a non-test file the step changed"
+
+
+@pytest.mark.parametrize(("old", "k"), [("Description", 2), ("return y", 0)])
+def test_mutant_refusal_refuses_text_that_is_not_there_once(tmp_path, old, k):
+    repo, base, staged = _mutant_step(tmp_path)
+    refusal = next_auto.mutant_refusal(repo, base, staged, ("src/app.py", old, "z"))
+    assert refusal == f"mutation: {old} occurs {k} times in src/app.py"
+
+
+def test_mutant_refusal_refuses_text_on_a_line_the_base_already_had(tmp_path):
+    repo, base, staged = _mutant_step(tmp_path)
+    refusal = next_auto.mutant_refusal(repo, base, staged, ("src/app.py", "def f(x)", "def g(x)"))
+    assert refusal == "mutation: the mutated text is not on a line the step changed"
+
+
+def test_mutant_refusal_reads_a_mutant_that_changes_nothing_as_a_survivor(tmp_path):
+    repo, base, staged = _mutant_step(tmp_path)
+    same = ("src/app.py", "return x + 1", "return x + 1")
+    assert next_auto.mutant_refusal(repo, base, staged, same) == (
+        "mutation survived: the step's tests still pass with return x + 1 => return x + 1 "
+        "applied to src/app.py"
+    )
+
+
+# Fixture shape: the _mutant_step step with a file that holds backticks of its own beside it: a
+# Markdown span once, and one text twice.
+TICKED = "# Description: a page\n\nUse `limit` here, `both` there and `both` again.\n"
+
+
+@pytest.mark.parametrize(
+    ("declared", "plain"),
+    [
+        # each text in backticks, as two reports of the eval run of 2026-12-30 had them
+        (("src/app.py", "`return x + 1`", "`return x`"), KILLING_MUTANT),
+        (("src/app.py", "` + 1`", "``"), ("src/app.py", " + 1", "")),
+        # plain already, or the backticks are the file's own: read as they stand
+        (KILLING_MUTANT, KILLING_MUTANT),
+        (("page.txt", "`limit`", "limit"), ("page.txt", "`limit`", "limit")),
+        (("page.txt", "`limit`", "`bound`"), ("page.txt", "`limit`", "`bound`")),
+        (("page.txt", "`both`", "`one`"), ("page.txt", "`both`", "`one`")),
+        # no text between them, or backticks on the new text alone
+        (("src/app.py", "``", "`x`"), ("src/app.py", "``", "`x`")),
+        (("src/app.py", "`", "x"), ("src/app.py", "`", "x")),
+        (("src/app.py", "x + 1", "`x`"), ("src/app.py", "x + 1", "`x`")),
+        # texts that are not each one pair: a note after one, a pair on the old text alone
+        *[
+            (("src/app.py", old, new), ("src/app.py", old, new))
+            for old, new in [
+                ("`return x + 1`", "`return x` (test_f fails)"),
+                ("`return x + 1`", "`return x`, killed by `test_f`"),
+                ("`return` x `+ 1`", "`return x`"),
+                ("`return x + 1`", "return x"),
+            ]
+        ],
+        # a path the step did not stage as a file is left for the refusal to name
+        *[
+            ((path, "`X = 1`", "`X = 2`"), (path, "`X = 1`", "`X = 2`"))
+            for path in ["`src/app.py`", "src.py", "src", "../x.py", "/x.py"]
+        ],
+    ],
+)
+@pytest.mark.parametrize("own_index", [True, False])
+def test_unquoted_mutant_reads_backticks_as_text_first(tmp_path, declared, plain, own_index):
+    index = None if own_index else tmp_path / "index"
+    repo, base, staged = _mutant_step(tmp_path)
+    (repo / "page.txt").write_text(TICKED)
+    if index is None:
+        git(repo, "add", "-A")
+    else:
+        git(repo, "reset", "-q")
+        next_auto.stage_check_index(repo, index, index.with_name("seed"))
+    staged = next_auto.staged_files(repo, index=index, base=base)
+    assert next_auto.unquoted_mutant(repo, staged, declared, index=index) == plain
+
+
+# Fixture shape: the _mutant_step step, whose test asserts f(1) == 2, so a mutant that changes
+# the sum is killed and one that reorders it is equivalent. The survivor line is the
+# text of the 3.5.13 spec's Requirement 1, read 2026-12-17.
+EQUIVALENT_MUTANT = ("src/app.py", "x + 1", "1 + x")
+
+
+SURVIVED = "mutation survived: the step's tests still pass with {1} => {2} applied to {0}"
+
+
+# TEST_CMD without -B, so a run writes the bytecode a later run in the same directory reads
+CACHING_TEST_CMD = [arg for arg in TEST_CMD if arg != "-B"]
+
+
+def _scratches(repo):
+    """The scratch directories left under the run base."""
+    return sorted((repo / ".next-auto").glob("next-auto-scratch-*"))
+
+
+def test_run_mutants_passes_a_mutant_the_step_test_kills(tmp_path):
+    repo, base, _staged = _mutant_step(tmp_path)
+    assert next_auto.run_mutants(repo, repo, base, [KILLING_MUTANT], TEST_CMD) is None
+    assert _scratches(repo) == []
+
+
+def test_run_mutants_refuses_a_mutant_the_tests_do_not_notice(tmp_path):
+    repo, base, _staged = _mutant_step(tmp_path)
+    refusal = next_auto.run_mutants(repo, repo, base, [EQUIVALENT_MUTANT], TEST_CMD)
+    assert refusal == SURVIVED.format(*EQUIVALENT_MUTANT)
+    assert _scratches(repo) == []
+
+
+@pytest.mark.parametrize("killed_first", [True, False])
+def test_run_mutants_gives_each_same_size_mutant_its_own_scratch(tmp_path, killed_first):
+    repo, base, _staged = _mutant_step(tmp_path)
+    killed = ("src/app.py", "x + 1", "x + 2")
+    assert len(killed[2]) == len(EQUIVALENT_MUTANT[2])
+    mutants = [killed, EQUIVALENT_MUTANT] if killed_first else [EQUIVALENT_MUTANT, killed]
+    refusal = next_auto.run_mutants(repo, repo, base, mutants, CACHING_TEST_CMD)
+    assert refusal == SURVIVED.format(*EQUIVALENT_MUTANT)
+
+
+def test_run_mutants_runs_in_the_staged_tree(tmp_path):
+    """The step adds src/new.py and deletes src.py, and its test imports the first and asserts
+    the second is gone. The killed mutant shows the added file was there to mutate; the
+    survivor shows every test passed in the scratch, the absence among them."""
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "src" / "new.py").write_text(
+        "# Description: the module the step adds\n# Description: one function\n\n\n"
+        "def g(x):\n    return x * 2\n"
+    )
+    (repo / "src.py").unlink()
+    (repo / "tests" / "test_new.py").write_text(
+        "from pathlib import Path\n\nfrom src.new import g\n\n\n"
+        "def test_g_doubles():\n    assert g(2) == 4\n\n\n"
+        "def test_src_py_is_gone():\n"
+        "    assert not (Path(__file__).parent.parent / 'src.py').exists()\n"
+    )
+    git(repo, "add", "-A")
+    killed = ("src/new.py", "x * 2", "x * 3")
+    equivalent = ("src/new.py", "x * 2", "2 * x")
+    assert next_auto.run_mutants(repo, repo, base, [killed], TEST_CMD) is None
+    refusal = next_auto.run_mutants(repo, repo, base, [equivalent], TEST_CMD)
+    assert refusal == SURVIVED.format(*equivalent)
+
+
+def test_run_mutants_links_the_trees_node_modules(tmp_path):
+    """One of the step's tests passes only beside an install, so the survivor shows the
+    scratch got the tree's node_modules as prove-red's scratch does."""
+    repo = _guard_repo(tmp_path, None)
+    with (repo / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("node_modules/\n")
+    (repo / "node_modules").mkdir()
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    _app_first_round(repo)
+    (repo / "tests" / "test_install.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_the_install_is_there():\n    assert Path('node_modules').is_dir()\n"
+    )
+    git(repo, "add", "-A")
+    refusal = next_auto.run_mutants(repo, repo, base, [EQUIVALENT_MUTANT], TEST_CMD)
+    assert refusal == SURVIVED.format(*EQUIVALENT_MUTANT)
+
+
+def test_run_mutants_leaves_the_worktrees_head_and_index_as_they_were(tmp_path):
+    index = tmp_path / "index"
+    repo, base, _staged = _mutant_step(tmp_path, index=index)
+
+    def state():
+        return (
+            git(repo, "worktree", "list").stdout,
+            git(repo, "rev-parse", "HEAD").stdout,
+            next_auto.staged_tree(repo, [], index=index),
+            git(repo, "diff", "--cached", "--name-only").stdout,
+        )
+
+    before = state()
+    mutants = [KILLING_MUTANT, EQUIVALENT_MUTANT]
+    refusal = next_auto.run_mutants(repo, repo, base, mutants, TEST_CMD, index=index)
+    assert refusal == SURVIVED.format(*EQUIVALENT_MUTANT)
+    assert state() == before
+    assert _scratches(repo) == []
+
+
+# The control run, ruled at the Chunk A boundary (the 3.5.13 spec's
+# Requirement 1, read 2026-12-18): Test runs once on the unmutated staged
+# tree in a fresh scratch before any mutant, and a red there is apparatus, never a kill.
+CONTROL_RED = (
+    "mutation: Test is red on the unmutated staged tree in a fresh scratch, so a mutant's red "
+    "there proves nothing: "
+)
+
+
+def _logged_step(tmp_path, needs=None):
+    """(repo, base, marker) for _app_first_round staged over _guard_repo, its test writing f(1)
+    to `marker`, outside the tree, on every run before it asserts; with `needs`, an ignored
+    file the tree holds, and so no scratch, that the test also asserts is there."""
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    marker = tmp_path / "runs.txt"
+    _app_first_round(repo)
+    test = (
+        "from pathlib import Path\n\nfrom src.app import f\n\n\ndef test_f_adds_one():\n"
+        f"    with open({str(marker)!r}, 'a') as fh:\n        fh.write(str(f(1)) + '\\n')\n"
+        "    assert f(1) == 2\n"
+    )
+    if needs is not None:
+        with (repo / ".git" / "info" / "exclude").open("a") as fh:
+            fh.write(f"{needs}\n")
+        (repo / needs).write_text("generated\n")
+        test += f"    assert Path({needs!r}).is_file()\n"
+    (repo / "tests" / "test_app.py").write_text(test)
+    git(repo, "add", "-A")
+    return repo, base, marker
+
+
+def test_run_mutants_runs_test_once_on_the_unmutated_tree_before_any_mutant(tmp_path):
+    """The marker reads the runs in order: the unmutated tree's f(1) of 2, then each mutant's."""
+    repo, base, marker = _logged_step(tmp_path)
+    mutants = [KILLING_MUTANT, ("src/app.py", "x + 1", "x + 2")]
+    assert next_auto.run_mutants(repo, repo, base, mutants, TEST_CMD) is None
+    assert marker.read_text() == "2\n1\n3\n"
+    assert _scratches(repo) == []
+
+
+def test_run_mutants_reads_a_red_unmutated_tree_as_apparatus_never_a_kill(tmp_path):
+    """The staged tree is green in place and red in any fresh scratch, which lacks the ignored
+    file its test needs, so every mutant would read as killed; no mutant runs."""
+    repo, base, marker = _logged_step(tmp_path, needs="generated.txt")
+    assert subprocess.run(TEST_CMD, cwd=str(repo), capture_output=True).returncode == 0
+    marker.unlink()
+    with pytest.raises(next_auto.MutationApparatusError) as caught:
+        next_auto.run_mutants(repo, repo, base, [KILLING_MUTANT], TEST_CMD)
+    assert str(caught.value).startswith(CONTROL_RED)
+    assert "1 failed" in str(caught.value)
+    assert marker.read_text() == "2\n"
+    assert _scratches(repo) == []
+
+
 # ---- adw 3.5.0: a comment-only fix round passes prove-red (spec item 8) ---------------------
 
 # Fixture shapes: the comment markers and documentation suffixes spec item 8 lists, over the
@@ -8669,11 +9251,11 @@ NO_TEST_LINE = (
 )
 
 
-def _attended_fix_round(tmp_path, first=_app_first_round):
-    """Step 1 through its first round (`first`) and commit N, then check begin 1 on the DONE
-    step."""
-    repo = _guard_repo(tmp_path, None)
-    attended_pass(repo, 1, first)
+def _attended_fix_round(tmp_path, first=_app_first_round, plan=PLAN, mutants=None):
+    """Step 1 of `plan` through its first round (`first`, checked with `mutants`) and commit N,
+    then check begin 1 on the DONE step."""
+    repo = _guard_repo(tmp_path, None, plan)
+    attended_pass(repo, 1, first, mutants)
     set_done(repo, 1, "1 test green, mutation killed both ways, CHECK PASS")
     assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
     rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
@@ -8745,6 +9327,999 @@ def test_gate_passes_a_comment_only_fix_round_in_a_run(tmp_path, capsys):
     path = next_auto.run_result_path(next_auto.load_state(repo), 1)
     result = json.loads(path.read_text(encoding="utf-8"))
     assert (result["red"], result["red_reason"]) == COMMENT_ROUND
+
+
+# ---- adw 3.5.13: gate reads the report and requires the kill (spec Requirement 1) ----------
+
+
+def _mutant_run(tmp_path, report=None, plan=REQUIRED_PLAN):
+    """A run over _guard_repo on `plan`, Step 1 begun and its first round in the worktree
+    (_app_first_round, whose test asserts f(1) == 2), with `report` as the implementer's
+    report-1.md when given. Returns (repo, worktree)."""
+    repo = _guard_repo(tmp_path, None, plan=plan)
+    git(repo, "push", "origin", "main")
+    next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    state = next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    wt = Path(state["worktree"])
+    _app_first_round(wt)
+    if report is not None:
+        (Path(state["run_dir"]) / "report-1.md").write_text(report)
+    return repo, wt
+
+
+def _run_result(repo):
+    """The run's result-1.json as a dict, or None when the gate left none."""
+    path = next_auto.run_result_path(next_auto.load_state(repo), 1)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _mutant_line(mutant):
+    return "Mutant: {}: {} => {}".format(*mutant)
+
+
+def test_gate_requires_and_records_the_kill_of_a_declared_mutant(tmp_path):
+    repo, _wt = _mutant_run(tmp_path, _report(f"- {_mutant_line(KILLING_MUTANT)}"))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["mutants"]) == (
+        "killed",
+        [dict(zip(("path", "old", "new"), KILLING_MUTANT, strict=True))],
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "`Mutant: src/app.py: return x + 1 => return x`",
+        "Mutant: src/app.py: `return x + 1` => `return x`",
+    ],
+    ids=["the-line", "each-text"],
+)
+def test_gate_takes_a_mutant_in_backticks_and_records_it_plain(tmp_path, line):
+    repo, _wt = _mutant_run(tmp_path, _report(line))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["mutants"]) == (
+        "killed",
+        [dict(zip(("path", "old", "new"), KILLING_MUTANT, strict=True))],
+    )
+
+
+def test_gate_applies_a_mutant_whose_text_has_backticks_in_the_file_as_it_stands(tmp_path):
+    """Read without its backticks the text would be replaced by itself, which survives."""
+    mutant = ("src/app.py", "`{x}`", "{x}")
+    repo, wt = _mutant_run(tmp_path, _report(_mutant_line(mutant)))
+    (wt / "src" / "app.py").write_text(APP.replace("return x", 'return f"`{x}`"'))
+    (wt / "tests" / "test_app.py").write_text(
+        'from src.app import f\n\n\ndef test_f_quotes():\n    assert f(1) == "`1`"\n'
+    )
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    assert _run_result(repo)["mutants"] == [dict(zip(("path", "old", "new"), mutant, strict=True))]
+
+
+@pytest.mark.parametrize(
+    ("mutant", "refusal"),
+    [
+        (("src/app.py", "`return y`", "`z`"), "mutation: return y occurs 0 times in src/app.py"),
+        (
+            ("src/app.py", "`Description`", "`z`"),
+            "mutation: Description occurs 2 times in src/app.py",
+        ),
+        (
+            ("src/app.py", "`def f(x):`", "`def f(y):`"),
+            "mutation: the mutated text is not on a line the step changed",
+        ),
+        (("src/app.py", "`x + 1`", "`1 + x`"), SURVIVED.format(*EQUIVALENT_MUTANT)),
+        (
+            ("tests/test_app.py", "`f(1)`", "`f(2)`"),
+            "mutation: tests/test_app.py is not a non-test file the step changed",
+        ),
+        (
+            ("src/app.py", "`return x + 1`", "`return x` (test_f fails)"),
+            "mutation: `return x + 1` occurs 0 times in src/app.py",
+        ),
+    ],
+    ids=["absent", "twice", "base-line", "survives", "test-file", "note-after"],
+)
+def test_gate_refuses_a_mutant_in_backticks_by_the_rules_of_a_plain_one(tmp_path, mutant, refusal):
+    repo, _wt = _mutant_run(tmp_path, _report(_mutant_line(mutant)))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (False, refusal)
+    assert _run_result(repo) is None
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("return x + 1", "return x"),
+        ("return x + 1", "return x, killed by `test_f`"),
+        ("return x + 1", "`return x`"),
+        ("`return x + 1`", "`return x`"),
+    ],
+)
+def test_gate_refuses_a_path_in_backticks(tmp_path, old, new):
+    """Read without its pair, the path would let a note or a half-quoted text beside it into the
+    replacement, which the odd path refuses."""
+    repo, _wt = _mutant_run(tmp_path, _report(_mutant_line(("`src/app.py`", old, new))))
+    refusal = "mutation: `src/app.py` is not a non-test file the step changed"
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (False, refusal)
+    assert _run_result(repo) is None
+
+
+def test_gate_refuses_a_line_in_backticks_with_a_note_after_it(tmp_path):
+    line = f"`{_mutant_line(KILLING_MUTANT)}` killed by `test_f_adds_one`"
+    repo, _wt = _mutant_run(tmp_path, _report(line))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (False, NO_MUTANT)
+    assert _run_result(repo) is None
+
+
+@pytest.mark.parametrize("path", ["{tree}/src/app.py", "/nowhere/app.py", "../app.py", "src"])
+def test_a_mutant_in_backticks_on_a_path_git_cannot_show_is_refused_like_a_plain_one(
+    tmp_path, monkeypatch, capsys, path
+):
+    """git exits nonzero on each of these, so none may reach it; gate K and check N both print
+    the refusal of a path the step did not change."""
+    monkeypatch.setattr(next_auto, "plan_commands", lambda worktree, plan: (TEST_CMD, LINT_OK))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "attended").mkdir()
+    repo, wt = _mutant_run(tmp_path / "run")
+    named = path.format(tree=wt)
+    report = _report(_mutant_line((named, "`return x + 1`", "`return x`")))
+    (wt.parent / "report-1.md").write_text(report)
+    assert next_auto.main(["--root", str(repo), "gate", "1"]) == 1
+    refusal = f"step 1: mutation: {named} is not a non-test file the step changed\n"
+    assert capsys.readouterr().out == f"GATE FAIL {refusal}"
+    repo = _attended_mutant_step(tmp_path / "attended")
+    named = path.format(tree=repo)
+    assert _check_cli(repo, _flag((named, "`return x + 1`", "`return x`"))) == 1
+    refusal = f"step 1: mutation: {named} is not a non-test file the step changed\n"
+    assert capsys.readouterr().err == f"CHECK FAIL {refusal}"
+    assert _record(repo)["failures"] == 1
+
+
+@pytest.mark.parametrize("report", [None, _report()], ids=["no-report", "declares-nothing"])
+def test_gate_refuses_a_required_step_whose_report_declares_no_mutant(tmp_path, report):
+    repo, _wt = _mutant_run(tmp_path, report)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (False, NO_MUTANT)
+    assert _run_result(repo) is None
+
+
+def test_gate_refuses_a_declared_mutant_the_tests_survive(tmp_path):
+    repo, _wt = _mutant_run(tmp_path, _report(_mutant_line(EQUIVALENT_MUTANT)))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (
+        False,
+        SURVIVED.format(*EQUIVALENT_MUTANT),
+    )
+    assert _run_result(repo) is None
+
+
+def test_gate_refuses_a_declared_mutant_on_a_line_the_base_already_had(tmp_path):
+    """Run, the mutant would kill (f's parameter renamed, so its body raises NameError); the
+    gate refuses it as not the step's before any run."""
+    mutant = ("src/app.py", "def f(x):", "def f(y):")
+    repo, _wt = _mutant_run(tmp_path, _report(_mutant_line(mutant)))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (
+        False,
+        "mutation: the mutated text is not on a line the step changed",
+    )
+    assert _run_result(repo) is None
+
+
+def test_gate_passes_an_n_a_step_with_no_report_and_records_n_a(tmp_path):
+    repo, _wt = _mutant_run(tmp_path, plan=PLAN)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert result["mutation"] == "n/a"
+    assert "mutants" not in result
+
+
+def test_gate_reads_a_red_unmutated_scratch_as_apparatus(tmp_path, capsys, monkeypatch):
+    """The step's test also needs an ignored file the worktree holds: Test is green in the
+    worktree and red in the control scratch, so the gate prints one GATE APPARATUS line."""
+    monkeypatch.setattr(next_auto, "plan_commands", lambda worktree, plan: (TEST_CMD, LINT_OK))
+    repo, wt = _mutant_run(tmp_path, _report(_mutant_line(KILLING_MUTANT)))
+    with (repo / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("generated.txt\n")
+    (wt / "generated.txt").write_text("generated\n")
+    test = wt / "tests" / "test_app.py"
+    test.write_text(
+        "from pathlib import Path\n\n" + test.read_text()
+        + "    assert Path('generated.txt').is_file()\n"
+    )  # fmt: skip
+    rc = next_auto.main(["--root", str(repo), "gate", "1"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert err.count("\n") == 1 and "Traceback" not in err
+    assert err.startswith(f"GATE APPARATUS step 1: {CONTROL_RED}")
+    assert _run_result(repo) is None
+
+
+# ---- adw 3.5.13: the gate's exemptions and order (spec Requirement 1) -----------------------
+
+
+def test_gate_reads_a_guard_proved_step_as_guard_with_no_report(tmp_path):
+    """A required step whose test passes at base is proved by its Guard-mutation: line in
+    prove-red, so it has met the requirement and declares nothing."""
+    repo = _guard_repo(tmp_path, plan=REQUIRED_PLAN)
+    git(repo, "push", "origin", "main")
+    next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    state = next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    (Path(state["worktree"]) / "tests" / "test_app.py").write_text(GUARD_TEST)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["guard_mutation"]) == (
+        "guard",
+        dict(zip(("path", "old", "new"), GUARD, strict=True)),
+    )
+    assert "mutants" not in result
+
+
+def test_gate_reads_a_comment_only_fix_round_on_a_required_step_as_n_a(tmp_path):
+    """The first round declares a mutant its test kills; the fix round changes a comment and a
+    page, with no report, and passes with mutation n/a."""
+    repo, wt = _mutant_run(tmp_path, _report(_mutant_line(KILLING_MUTANT)))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    assert _run_result(repo)["mutation"] == "killed"
+    next_auto.set_step(repo, 1, "done", "1 test green, mutation killed both ways")
+    assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
+    state = next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    assert state["fix_round"] is True
+    (Path(state["run_dir"]) / "report-1.md").unlink()
+    _comment_round(wt)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["red"], result["red_reason"]) == ("n/a", *COMMENT_ROUND)
+
+
+def _required_run_without_mutants(tmp_path, monkeypatch):
+    """start_wt on REQUIRED_PLAN with Step 1 begun and run_mutants replaced by a function that
+    raises, so a gate that reaches the mutant runs fails the test. Returns (repo, wt, state)."""
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("run_mutants ran")
+
+    monkeypatch.setattr(next_auto, "run_mutants", refuse)
+    repo, wt = start_wt(tmp_path, plan=REQUIRED_PLAN)
+    return repo, wt, next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+
+
+def test_gate_never_runs_a_mutant_on_a_step_whose_test_is_red(tmp_path, monkeypatch):
+    repo, wt, state = _required_run_without_mutants(tmp_path, monkeypatch)
+    good_step(wt)
+    (wt / "src.py").write_text("# Description: fixture\n# Description: two\nX = 1\nFEATURE = 41\n")
+    mutant = ("src.py", "FEATURE = 41", "FEATURE = 40")
+    (Path(state["run_dir"]) / "report-1.md").write_text(_report(_mutant_line(mutant)))
+    ok, reason = next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert not ok
+    assert reason.startswith("Test is red after the step:")
+
+
+def test_gate_raises_a_pending_prove_red_apparatus_before_any_mutant(tmp_path, monkeypatch):
+    repo, wt, state = _required_run_without_mutants(tmp_path, monkeypatch)
+    _ignored_module_step(wt, repo / ".git" / "info" / "exclude")
+    (Path(state["run_dir"]) / "report-1.md").write_text(_report(_mutant_line(KILLING_MUTANT)))
+    with pytest.raises(next_auto.ProveRedApparatusError, match="'genmod'"):
+        next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert _run_result(repo) is None
+
+
+# ---- adw 3.5.13: check N takes the mutant (spec Requirement 1) ------------------------------
+
+# Fixture shape: `check N --mutant "<path>: <old> => <new>"` over the _app_first_round step, whose
+# test asserts f(1) == 2. The refusals follow the report's, worded for the flag.
+NO_MUTANT_FLAG = 'mutation: no mutant declared (--mutant "<path>: <old> => <new>")'
+
+
+def _flag(mutant):
+    return "{}: {} => {}".format(*mutant)
+
+
+def _attended_mutant_step(tmp_path, plan=REQUIRED_PLAN):
+    """An attended step 1 begun on `plan` over _guard_repo, its first round in the tree."""
+    repo = _guard_repo(tmp_path, None, plan=plan)
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    _app_first_round(repo)
+    return repo
+
+
+def _check_cli(repo, *mutants):
+    flags = [arg for mutant in mutants for arg in ("--mutant", mutant)]
+    return next_auto.main(["--root", str(repo), "check", "1", *flags])
+
+
+def _never(what):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError(f"{what} ran")
+
+    return refuse
+
+
+def test_check_requires_and_records_the_kill_of_a_declared_mutant(tmp_path, capsys):
+    """The step is read from the check's private index: the real one still holds the base."""
+    repo = _attended_mutant_step(tmp_path)
+    second = ("src/app.py", "x + 1", "x + 2")
+    assert _check_cli(repo, _flag(KILLING_MUTANT), _flag(second)) == 0
+    assert capsys.readouterr().out == "CHECK PASS step 1\n"
+    result = json.loads(attended_result(repo).read_text(encoding="utf-8"))
+    assert (result["mutation"], result["mutants"]) == (
+        "killed",
+        [dict(zip(("path", "old", "new"), m, strict=True)) for m in (KILLING_MUTANT, second)],
+    )
+    assert git(repo, "diff", "--cached", "--name-only").stdout == ""
+    assert _scratches(repo) == []
+
+
+def test_check_takes_a_mutant_whose_texts_are_in_backticks(tmp_path, capsys):
+    repo = _attended_mutant_step(tmp_path)
+    assert _check_cli(repo, "src/app.py: `return x + 1` => `return x`") == 0
+    assert capsys.readouterr().out == "CHECK PASS step 1\n"
+    result = json.loads(attended_result(repo).read_text(encoding="utf-8"))
+    assert result["mutants"] == [dict(zip(("path", "old", "new"), KILLING_MUTANT, strict=True))]
+
+
+def test_check_refuses_a_required_step_given_no_mutant_and_counts_it(tmp_path, capsys):
+    repo = _attended_mutant_step(tmp_path)
+    assert _check_cli(repo) == 1
+    assert capsys.readouterr().err == f"CHECK FAIL step 1: {NO_MUTANT_FLAG}\n"
+    assert _record(repo)["failures"] == 1
+    assert not attended_result(repo).exists()
+
+
+@pytest.mark.parametrize(
+    ("mutants", "refusal"),
+    [
+        ([_flag(KILLING_MUTANT)] * 3, "mutation: 3 mutants declared; at most two"),
+        (
+            ["src/app.py: return x + 1"],
+            'mutation: --mutant "src/app.py: return x + 1" is not "<path>: <old> => <new>"',
+        ),
+    ],
+    ids=["three", "no-arrow"],
+)
+def test_check_refuses_mutant_flags_it_cannot_take_before_anything_runs(
+    tmp_path, capsys, monkeypatch, mutants, refusal
+):
+    """A flag typed wrong is no red attempt: nothing was staged or run, so nothing counts."""
+    repo = _attended_mutant_step(tmp_path)
+    monkeypatch.setattr(next_auto, "stage_check_index", _never("the staging"))
+    assert _check_cli(repo, *mutants) == 1
+    assert capsys.readouterr().err == f"CHECK FAIL step 1: {refusal}\n"
+    assert _record(repo)["failures"] == 0
+
+
+def test_check_begin_takes_no_mutant(tmp_path, capsys):
+    repo = _guard_repo(tmp_path, None, plan=REQUIRED_PLAN)
+    with pytest.raises(SystemExit) as caught:
+        next_auto.main(["--root", str(repo), "check", "begin", "1", "--mutant", "a: b => c"])
+    assert caught.value.code == 2
+    assert "check takes 'begin N'" in capsys.readouterr().err
+    assert not next_auto.attended_record_path(repo, 1).exists()
+
+
+@pytest.mark.parametrize(
+    ("mutant", "refusal"),
+    [
+        (EQUIVALENT_MUTANT, SURVIVED.format(*EQUIVALENT_MUTANT)),
+        (
+            ("src/app.py", "def f(x):", "def f(y):"),
+            "mutation: the mutated text is not on a line the step changed",
+        ),
+    ],
+    ids=["survives", "base-line"],
+)
+def test_check_fails_a_mutant_that_survives_or_is_not_the_steps(tmp_path, capsys, mutant, refusal):
+    repo = _attended_mutant_step(tmp_path)
+    assert _check_cli(repo, _flag(mutant)) == 1
+    assert capsys.readouterr().err == f"CHECK FAIL step 1: {refusal}\n"
+    assert _record(repo)["failures"] == 1
+    assert not attended_result(repo).exists()
+
+
+def test_check_reads_the_plans_test_files_globs_for_a_mutants_path(tmp_path, capsys):
+    """A helper the plan's Test-files globs make a test is no file a mutant may name."""
+    globs = "- Test-files: tests/*.py, src/helper.py\n"
+    run = "- Run: uv run python -m fixturepkg\n"
+    repo = _attended_mutant_step(tmp_path, plan=REQUIRED_PLAN.replace(run, run + globs, 1))
+    (repo / "src" / "helper.py").write_text("# Description: a helper\n# Description: one\nY = 1\n")
+    assert _check_cli(repo, "src/helper.py: Y = 1 => Y = 2") == 1
+    assert capsys.readouterr().err == (
+        "CHECK FAIL step 1: mutation: src/helper.py is not a non-test file the step changed\n"
+    )
+
+
+def test_check_reads_a_red_unmutated_scratch_as_apparatus_and_counts_nothing(tmp_path, capsys):
+    """The step's test also needs an ignored file the tree holds and no scratch does."""
+    repo = _attended_mutant_step(tmp_path)
+    with (repo / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("generated.txt\n")
+    (repo / "generated.txt").write_text("generated\n")
+    test = repo / "tests" / "test_app.py"
+    test.write_text(
+        "from pathlib import Path\n\n" + test.read_text()
+        + "    assert Path('generated.txt').is_file()\n"
+    )  # fmt: skip
+    assert _check_cli(repo, _flag(KILLING_MUTANT)) == 2
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert err.startswith(f"CHECK APPARATUS step 1: {CONTROL_RED}")
+    assert _record(repo)["failures"] == 0
+    assert not attended_result(repo).exists()
+
+
+def test_check_runs_no_mutant_on_a_step_another_check_failed(tmp_path, monkeypatch):
+    """Lint is the last check before the mutants, so a red Lint alone shows the order."""
+    repo = _attended_mutant_step(tmp_path)
+    monkeypatch.setattr(next_auto, "run_mutants", _never("a mutant"))
+    monkeypatch.setattr(next_auto, "_lint_value", lambda *_args: "Lint failed: E501")
+    assert next_auto.check_step(repo, 1, [_flag(KILLING_MUTANT)]) == (
+        1,
+        ["CHECK FAIL step 1: Lint failed: E501"],
+    )
+
+
+def test_check_runs_no_mutant_while_a_prove_red_apparatus_stands(tmp_path, monkeypatch):
+    repo = begun(tmp_path, plan_text=REQUIRED_PLAN)
+    monkeypatch.setattr(next_auto, "run_mutants", _never("a mutant"))
+    _ignored_module_step(repo, repo / ".git" / "info" / "exclude")
+    rc, lines = next_auto.check_step(repo, 1, [_flag(KILLING_MUTANT)])
+    assert rc == 2 and len(lines) == 1
+    assert lines[0].startswith("CHECK APPARATUS step 1: prove-red:")
+
+
+# ---- adw 3.5.13: the attended exemptions (spec Requirement 1) -------------------------------
+
+
+def _attended_result(repo):
+    return json.loads(attended_result(repo).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [("Mutation: required", "external"), ("Mutation: n/a (the fixture)", "n/a")],
+)
+def test_check_reads_a_test_repo_steps_mutation_from_its_header(tmp_path, header, value):
+    """The engine never runs the other repository's tests, so it kills no mutant there: a
+    required header reads `external`, as `red` does, and an n/a one stays n/a."""
+    repo, _stub_path = _exempt_begun(tmp_path, "echo '19 of 19 PASS'\n")
+    plan = repo / "prompt_plan.md"
+    plan.write_text(plan.read_text().replace("Mutation: required", header, 1))
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    result = _attended_result(repo)
+    assert (result["mutation"], result["red"]) == (value, "external")
+    assert "mutants" not in result
+
+
+def test_check_reads_a_guard_proved_step_as_guard_with_no_mutant(tmp_path):
+    repo = _guard_begun(tmp_path, plan=REQUIRED_PLAN)
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    result = _attended_result(repo)
+    assert (result["mutation"], result["guard_mutation"]) == (
+        "guard",
+        dict(zip(("path", "old", "new"), GUARD, strict=True)),
+    )
+    assert "mutants" not in result
+
+
+def test_check_reads_a_comment_only_fix_round_on_a_required_step_as_n_a(tmp_path, capsys):
+    repo = _attended_fix_round(tmp_path, plan=REQUIRED_PLAN, mutants=[_flag(KILLING_MUTANT)])
+    _comment_round(repo)
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    result = _attended_result(repo)
+    assert (result["mutation"], result["red"], result["red_reason"]) == ("n/a", *COMMENT_ROUND)
+
+
+def test_check_reads_an_n_a_step_as_n_a(tmp_path):
+    repo = _attended_mutant_step(tmp_path, plan=PLAN)
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    assert _attended_result(repo)["mutation"] == "n/a"
+
+
+def test_check_refuses_a_mutant_on_an_n_a_step_before_anything_runs(tmp_path, capsys, monkeypatch):
+    repo = _attended_mutant_step(tmp_path, plan=PLAN)
+    monkeypatch.setattr(next_auto, "stage_check_index", _never("the staging"))
+    assert _check_cli(repo, _flag(KILLING_MUTANT)) == 1
+    assert capsys.readouterr().err == (
+        "CHECK FAIL step 1: mutation: a Mutation: n/a step takes no mutant\n"
+    )
+    assert _record(repo)["failures"] == 0
+
+
+# ---- adw 3.5.13: fix rounds, the review package, targets and limits (spec Requirement 1) -----
+
+# a mutant that never returns, on the line _app_first_round changes
+LOOPING_MUTANT = ("src/app.py", "return x + 1", "while True: pass")
+
+
+def _entry(mutant, **more):
+    return dict(zip(("path", "old", "new"), mutant, strict=True), **more)
+
+
+def _second_code_round(tree):
+    """A fix round's code change over _app_first_round: f adds two, its test red before it."""
+    test = tree / "tests" / "test_app.py"
+    test.write_text(test.read_text().replace("f(1) == 2", "f(1) == 3"))
+    app = tree / "src" / "app.py"
+    app.write_text(app.read_text().replace("return x + 1", "return x + 2"))
+
+
+def test_check_needs_a_mutant_for_a_code_fix_round_on_an_n_a_step(tmp_path, capsys):
+    """The n/a line speaks for its own step, and the boundary's fix round, begun on the chunk's
+    last step, can fix any step of the chunk."""
+    repo = _attended_fix_round(tmp_path, plan=PLAN)
+    _second_code_round(repo)
+    assert _check_cli(repo) == 1
+    assert capsys.readouterr().err == f"CHECK FAIL step 1: {NO_MUTANT_FLAG}\n"
+    assert _record(repo)["failures"] == 1
+    mutant = ("src/app.py", "return x + 2", "return x + 1")
+    assert _check_cli(repo, _flag(mutant)) == 0
+    result = _attended_result(repo)
+    assert (result["mutation"], result["mutants"]) == ("killed", [_entry(mutant)])
+
+
+def test_check_reads_a_test_only_fix_round_on_an_n_a_step_as_n_a(tmp_path):
+    """The round adds a test its Guard-mutation: line proves and the plan carries a new Finding:
+    the plan is the loop's own edit, so no non-test file changed and the n/a line stands."""
+    plan = _step1_with("Guard-mutation: src/app.py: return x + 1 => return x")
+    repo = _attended_fix_round(tmp_path, plan=plan)
+    test = repo / "tests" / "test_app.py"
+    test.write_text(test.read_text() + "\n\ndef test_f_of_two():\n    assert f(2) == 3\n")
+    with (repo / "prompt_plan.md").open("a") as fh:
+        fh.write("- a finding of the round\n")
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    result = _attended_result(repo)
+    assert (result["mutation"], "mutation_reason" in result) == ("n/a", False)
+
+
+def _committed_required_step(tmp_path):
+    """(repo, base) with step 1 of REQUIRED_PLAN checked with a killing mutant and committed."""
+    repo = _guard_repo(tmp_path, None, REQUIRED_PLAN)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    attended_pass(repo, 1, _app_first_round, [_flag(KILLING_MUTANT)])
+    set_done(repo, 1, "red then green")
+    assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
+    return repo, base
+
+
+def _package_steps(repo, base):
+    """The attended package's step sections, one string per step."""
+    text = next_auto.review_package(repo, 1, base=base).read_text(encoding="utf-8")
+    return text.split("## Steps in this chunk", 1)[1].split("### Step ")[1:]
+
+
+def test_review_package_prints_each_steps_mutation_and_mutants(tmp_path):
+    repo, base = _committed_required_step(tmp_path)
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    first, second = _package_steps(repo, base)
+    assert f"\nMutation: killed (commit {head[:8]})\nMutant: {_flag(KILLING_MUTANT)}\n" in first
+    assert "\nMutation: no check result for this step\n" in second
+    assert "Mutant:" not in second
+
+
+def test_review_package_names_a_result_the_diff_does_not_show(tmp_path):
+    """A re-review is based at the chunk's last commit, so an earlier step's file speaks for a
+    commit the package leaves out."""
+    repo, _base = _committed_required_step(tmp_path)
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    first, _second = _package_steps(repo, head)
+    assert f"\nMutation: killed (commit {head[:8]}, outside this package's diff)\n" in first
+
+
+@pytest.mark.parametrize(
+    ("text", "lines"),
+    [
+        (
+            json.dumps({"mutation": "killed", "mutants": [_entry(LOOPING_MUTANT, timed_out=True)]}),
+            [
+                "Mutation: killed (not committed)",
+                "Mutant: src/app.py: return x + 1 => while True: pass (timed out)",
+            ],
+        ),
+        (
+            json.dumps(
+                {
+                    "mutation": "n/a",
+                    "mutation_reason": "the step only deletes lines outside its tests",
+                }
+            ),
+            ["Mutation: n/a, the step only deletes lines outside its tests (not committed)"],
+        ),
+        ("{", ["Mutation: check result unreadable: "]),
+    ],
+    ids=["timed-out", "only-deletes", "unreadable"],
+)
+def test_review_package_reads_the_result_file_as_it_is(tmp_path, text, lines):
+    repo, base = _committed_required_step(tmp_path)
+    attended_result(repo).write_text(text)
+    first, _second = _package_steps(repo, base)
+    for line in lines:
+        assert f"\n{line}" in first
+
+
+# Fixture shape: text that is in the link's target path and in the file it points at, so a
+# replacement made through the link would land in that file, which no scratch cleanup restores.
+LINK_MUTANT = ("src/link.py", "outside", "changed")
+
+
+def _stage_link(tree, tmp_path):
+    """src/link.py in `tree` as a link to a file outside the repository; returns that file."""
+    outside = tmp_path / "outside.py"
+    outside.write_text("X = 'outside'\n")
+    (tree / "src" / "link.py").symlink_to(outside)
+    return outside
+
+
+def test_check_refuses_a_mutant_on_a_symlink_and_leaves_its_target(tmp_path, capsys):
+    repo = _attended_mutant_step(tmp_path)
+    outside = _stage_link(repo, tmp_path)
+    assert _check_cli(repo, _flag(LINK_MUTANT)) == 1
+    assert capsys.readouterr().err == (
+        "CHECK FAIL step 1: mutation: src/link.py is not a regular file\n"
+    )
+    assert outside.read_text() == "X = 'outside'\n"
+
+
+def test_gate_refuses_a_mutant_on_a_symlink_and_leaves_its_target(tmp_path):
+    repo, wt = _mutant_run(tmp_path, _report(_mutant_line(LINK_MUTANT)))
+    outside = _stage_link(wt, tmp_path)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (
+        False,
+        "mutation: src/link.py is not a regular file",
+    )
+    assert outside.read_text() == "X = 'outside'\n"
+
+
+LATIN_1_APP = "# -*- coding: latin-1 -*-\n# caf\u00e9\n\n\ndef f(x):\n    return x + 1\n"
+
+
+def test_check_refuses_a_mutant_on_a_file_that_is_not_utf_8(tmp_path, capsys):
+    repo = _attended_mutant_step(tmp_path)
+    (repo / "src" / "app.py").write_bytes(LATIN_1_APP.encode("latin-1"))
+    assert _check_cli(repo, _flag(KILLING_MUTANT)) == 1
+    assert capsys.readouterr().err == (
+        "CHECK FAIL step 1: mutation: src/app.py is not UTF-8 text\n"
+    )
+
+
+def test_mutant_refusal_reads_a_step_that_moves_a_file_to_utf_8(tmp_path):
+    """The base side of the diff is Latin-1 and the staged file is not, so it is a target."""
+    repo = _guard_repo(tmp_path, None)
+    app = repo / "src" / "app.py"
+    app.write_bytes(LATIN_1_APP.replace("x + 1", "x").encode("latin-1"))
+    git(repo, "commit", "-qam", "a Latin-1 file")
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    app.write_text(LATIN_1_APP.replace("latin-1", "utf-8"), encoding="utf-8")
+    git(repo, "add", "-A")
+    assert next_auto.mutant_refusal(repo, base, ["src/app.py"], KILLING_MUTANT) is None
+
+
+def test_run_mutants_keeps_a_crlf_files_line_endings(tmp_path):
+    """The test also reads the file's bytes, so a mutant written with LF would go red for its
+    line endings alone and an equivalent one would read as killed."""
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    _app_first_round(repo)
+    app = repo / "src" / "app.py"
+    app.write_bytes(app.read_bytes().replace(b"\n", b"\r\n"))
+    test = repo / "tests" / "test_app.py"
+    test.write_text(
+        "from pathlib import Path\n\n" + test.read_text()
+        + "    assert Path('src/app.py').read_bytes().count(b'\\r\\n') == 6\n"
+    )  # fmt: skip
+    git(repo, "add", "-A")
+    assert next_auto.mutant_refusal(repo, base, ["src/app.py"], EQUIVALENT_MUTANT) is None
+    refusal = next_auto.run_mutants(repo, repo, base, [EQUIVALENT_MUTANT], TEST_CMD)
+    assert refusal == SURVIVED.format(*EQUIVALENT_MUTANT)
+
+
+def test_mutant_refusal_numbers_the_lines_of_a_file_with_a_lone_cr_as_the_diff_does(tmp_path):
+    repo = _guard_repo(tmp_path, None)
+    app = repo / "src" / "app.py"
+    app.write_bytes(APP.replace("one function", "one\rfunction").encode())
+    git(repo, "commit", "-qam", "a lone CR in a comment")
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    app.write_bytes(app.read_bytes().replace(b"return x", b"return x + 1"))
+    git(repo, "add", "-A")
+    assert next_auto.mutant_refusal(repo, base, ["src/app.py"], KILLING_MUTANT) is None
+
+
+def _wrong_early_return(tree):
+    """The base of a step that only deletes: f returns 0 before its real return."""
+    app = tree / "src" / "app.py"
+    app.write_text(APP.replace("    return x\n", "    return 0\n    return x\n"))
+    git(tree, "commit", "-qam", "a wrong early return")
+
+
+def _delete_the_return(tree):
+    (tree / "src" / "app.py").write_text(APP)
+    (tree / "tests" / "test_app.py").write_text(GUARD_TEST)
+
+
+ONLY_DELETES = ("n/a", "the step only deletes lines outside its tests")
+
+
+def _attended_delete_step(tmp_path, base_edit=_wrong_early_return):
+    """An attended step 1 on REQUIRED_PLAN over `base_edit`, its plan line set IN PROGRESS as
+    the loop sets it, which adds a line to the plan and to no file of the step's."""
+    repo = _guard_repo(tmp_path, None, plan=REQUIRED_PLAN)
+    base_edit(repo)
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    plan = repo / "prompt_plan.md"
+    plan.write_bytes(next_plan.set_status_bytes(plan.read_bytes(), 1, "in-progress", ""))
+    return repo
+
+
+def test_check_passes_a_step_that_only_deletes_lines_with_no_mutant(tmp_path, capsys):
+    repo = _attended_delete_step(tmp_path)
+    _delete_the_return(repo)
+    assert _check_cli(repo) == 0, capsys.readouterr().err
+    result = _attended_result(repo)
+    assert (result["mutation"], result["mutation_reason"]) == ONLY_DELETES
+    assert (result["red"], "mutants" in result) == ("proved", False)
+
+
+def test_check_passes_a_step_that_deletes_a_whole_file_with_no_mutant(tmp_path, capsys):
+    repo = _attended_delete_step(tmp_path, lambda _tree: None)
+    (repo / "src.py").unlink()
+    (repo / "tests" / "test_gone.py").write_text(
+        "from pathlib import Path\n\n\ndef test_gone():\n    assert not Path('src.py').exists()\n"
+    )
+    assert _check_cli(repo) == 0, capsys.readouterr().err
+    result = _attended_result(repo)
+    assert (result["mutation"], result["mutation_reason"]) == ONLY_DELETES
+
+
+def test_check_needs_a_mutant_when_a_deleting_step_also_adds_a_line(tmp_path, capsys):
+    repo = _attended_delete_step(tmp_path)
+    _delete_the_return(repo)
+    with (repo / "src.py").open("a") as fh:
+        fh.write("Y = 2\n")
+    assert _check_cli(repo) == 1
+    assert capsys.readouterr().err == f"CHECK FAIL step 1: {NO_MUTANT_FLAG}\n"
+
+
+def _wrong_constant(tree):
+    """A constant to delete from src.py, committed as the base."""
+    with (tree / "src.py").open("a") as fh:
+        fh.write("WRONG = 1\n")
+    git(tree, "commit", "-qam", "a wrong constant")
+
+
+def _pending_record_line(tree):
+    """The step.done line the step before left uncommitted, which rides in this step's commit."""
+    with (tree / RECORD_FILE).open("a") as fh:
+        fh.write("- a pending line\n")
+
+
+def _delete_the_constant(tree):
+    src = tree / "src.py"
+    src.write_text(src.read_text().replace("WRONG = 1\n", ""))
+    (tree / "tests" / "test_wrong.py").write_text(
+        "import src\n\n\ndef test_wrong_is_gone():\n    assert not hasattr(src, 'WRONG')\n"
+    )
+
+
+def test_check_counts_no_pending_record_line_as_a_deleting_steps_change(tmp_path):
+    repo, _control = record_repo(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
+    _wrong_constant(repo)
+    _pending_record_line(repo)
+    attended_pass(repo, 1, _delete_the_constant)
+    result = _attended_result(repo)
+    assert (result["mutation"], result["mutation_reason"]) == ONLY_DELETES
+
+
+def test_gate_counts_no_pending_record_line_as_a_deleting_steps_change(tmp_path):
+    repo, _control = record_repo(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
+    _wrong_constant(repo)
+    git(repo, "push", "-q", "origin", "main")
+    state = next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    wt = Path(state["worktree"])
+    _pending_record_line(wt)
+    next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    _delete_the_constant(wt)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["mutation_reason"]) == ONLY_DELETES
+
+
+def test_gate_passes_a_step_that_only_deletes_lines_with_no_report(tmp_path):
+    repo = _guard_repo(tmp_path, None, plan=REQUIRED_PLAN)
+    _wrong_early_return(repo)
+    git(repo, "push", "origin", "main")
+    next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    state = next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    _delete_the_return(Path(state["worktree"]))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["mutation_reason"]) == ONLY_DELETES
+
+
+def test_check_reads_a_test_repo_step_that_only_deletes_as_external(tmp_path):
+    """Prove-red never ran, so nothing showed a test red against the deleted lines."""
+    repo, _stub_path = _exempt_begun(tmp_path, "echo '19 of 19 PASS'\n")
+    note = repo / "docs" / "note.md"
+    note.write_text("one\ntwo\n")
+    git(repo, "add", "docs")
+    git(repo, "commit", "-qm", "a page")
+    rec = attended_record(repo)
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    rec.write_text(json.dumps(dict(json.loads(rec.read_text()), base_head=head)))
+    note.write_text("one\n")
+    assert next_auto.check_step(repo, 1) == (0, ["CHECK PASS step 1"])
+    result = _attended_result(repo)
+    assert (result["mutation"], "mutation_reason" in result) == ("external", False)
+
+
+@pytest.mark.parametrize(
+    ("changes", "gone", "expected"),
+    [
+        ([], set(), False),
+        ([("a.py", "0", "3")], set(), True),
+        ([("a.py", "0", "3"), ("b.py", "1", "3")], set(), False),
+        ([("a.py", "0", "0")], set(), False),  # a new empty file, or a mode change
+        ([("a.py", "0", "0")], {"a.py"}, True),  # an empty file deleted
+        ([("a.bin", "-", "-")], set(), False),  # a binary file changed
+        ([("a.bin", "-", "-")], {"a.bin"}, True),  # a binary file deleted
+    ],
+)
+def test_only_deletes_lines_reads_each_change(changes, gone, expected):
+    assert next_auto._only_deletes_lines(changes, gone) is expected
+
+
+def test_non_test_changes_leaves_out_the_tests_the_plan_and_the_record(tmp_path):
+    """A rename reads as its removal and its addition, and a name git would quote is whole."""
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    _app_first_round(repo)
+    git(repo, "mv", "src.py", "caf\u00e9.py")
+    record = "docs/records/fixture.md"
+    (repo / "docs" / "records").mkdir(parents=True)
+    (repo / record).write_text("a line\n")
+    with (repo / "prompt_plan.md").open("a") as fh:
+        fh.write("- a finding\n")
+    git(repo, "add", "-A")
+    own = ("prompt_plan.md", record)
+    assert sorted(next_auto._non_test_changes(repo, base, None, own)) == [
+        ("caf\u00e9.py", "3", "0"),
+        ("src.py", "0", "3"),
+        ("src/app.py", "1", "1"),
+    ]
+    assert [c[0] for c in next_auto._non_test_changes(repo, base, ["src/*.py"], own)] == [
+        "caf\u00e9.py", "src.py", "tests/test_app.py"
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(("unmutated", "limit"), [(0.5, 60), (20, 60), (30, 90), (700, 2100)])
+def test_mutant_limit_is_three_times_the_unmutated_run_and_never_under_a_minute(unmutated, limit):
+    assert next_auto.mutant_limit(unmutated) == limit
+
+
+def _gone(pid):
+    """Whether process `pid` has ended, given ten seconds to."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_check_reads_a_looping_mutant_as_killed_and_marks_it_timed_out(
+    tmp_path, capsys, monkeypatch
+):
+    """The Test command is a shell that starts pytest, so only a kill of the group ends the
+    pytest that loops; the last pid the test wrote is that run's."""
+    monkeypatch.setattr(next_auto, "MUTANT_LIMIT_FLOOR", 2)
+    pids = tmp_path / "pids.txt"
+    repo = _guard_repo(tmp_path, None, plan=REQUIRED_PLAN)
+    shell = ["sh", "-c", f"{shlex.join(TEST_CMD)}; exit $?"]
+    rc, msg = next_auto.check_begin(repo, 1, test_cmd=shell, lint_cmd=LINT_OK)
+    assert rc == 0, msg
+    _app_first_round(repo)
+    test = repo / "tests" / "test_app.py"
+    test.write_text(
+        "import os\n\n" + test.read_text().replace(
+            "    assert",
+            f"    with open({str(pids)!r}, 'a') as fh:\n        fh.write(f'{{os.getpid()}}\\n')\n"
+            "    assert",
+        )
+    )  # fmt: skip
+    assert _check_cli(repo, _flag(LOOPING_MUTANT), _flag(KILLING_MUTANT)) == 0
+    assert capsys.readouterr().out == "CHECK PASS step 1\n"
+    result = _attended_result(repo)
+    assert result["mutation"] == "killed"
+    assert result["mutants"][0] == _entry(LOOPING_MUTANT, timed_out=True)
+    looping = int(pids.read_text().split()[-2])
+    assert _gone(looping)
+    assert _scratches(repo) == []
+
+
+def test_gate_reads_a_looping_mutant_as_killed_and_marks_it_timed_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(next_auto, "MUTANT_LIMIT_FLOOR", 2)
+    repo, _wt = _mutant_run(tmp_path, _report(_mutant_line(LOOPING_MUTANT)))
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK) == (True, "gate passed")
+    result = _run_result(repo)
+    assert (result["mutation"], result["mutants"]) == (
+        "killed",
+        [_entry(LOOPING_MUTANT, timed_out=True)],
+    )
+
+
+def _leaves_a_child(pid_file, code, *, own_session):
+    """A command that starts a child holding its output open, prints a line and exits `code`."""
+    program = (
+        "import subprocess, sys\n"
+        f"child = subprocess.Popen(['sleep', '20'], start_new_session={own_session})\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        f"print('done'); sys.exit({code})\n"
+    )
+    return [sys.executable, "-c", program]
+
+
+@pytest.mark.parametrize("own_session", [False, True], ids=["in-the-group", "own-session"])
+@pytest.mark.parametrize("code", [0, 3])
+def test_run_group_returns_the_exit_code_of_a_command_whose_child_holds_its_output(
+    tmp_path, code, own_session
+):
+    """The command finished, so past the limit its own exit code stands with what it printed; a
+    child still in its group ends with the group, and one in a session of its own is out of
+    reach and stops nothing."""
+    pid_file = tmp_path / "pid.txt"
+    cmd = _leaves_a_child(pid_file, code, own_session=own_session)
+    try:
+        assert next_auto.run_group(cmd, tmp_path, limit=1.5) == (code, "done\n")
+        if not own_session:
+            assert _gone(int(pid_file.read_text()))
+    finally:
+        if own_session:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_run_external_test_passes_a_command_whose_child_holds_its_output(tmp_path):
+    cmd = _leaves_a_child(tmp_path / "pid.txt", 0, own_session=False)
+    assert next_auto.run_external_test(cmd, tmp_path, limit=1.5) == (0, "done")
+
+
+def test_run_mutants_reads_a_passing_run_that_leaves_a_child_as_a_survivor(tmp_path, monkeypatch):
+    """The mutant changes no result and starts a child that holds Test's output, which `-s`
+    leaves uncaptured, past the limit."""
+    monkeypatch.setattr(next_auto, "MUTANT_LIMIT_FLOOR", 2)
+    repo = _guard_repo(tmp_path, None)
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    _app_first_round(repo)
+    git(repo, "add", "-A")
+    leak = "return x + 1 + 0 * __import__('subprocess').Popen(['sleep', '20']).pid"
+    mutant = ("src/app.py", "return x + 1", leak)
+    timed_out = []
+    refusal = next_auto.run_mutants(
+        repo, repo, base, [mutant], [*TEST_CMD, "-s"], timed_out=timed_out
+    )
+    assert (refusal, timed_out) == (SURVIVED.format(*mutant), [])
+
+
+def test_run_group_ends_the_group_when_the_engine_is_interrupted(tmp_path):
+    """The command runs in a session of its own, so the terminal's interrupt reaches the engine
+    alone and a looping run would outlive it."""
+    pid_file = tmp_path / "pid.txt"
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 1)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            next_auto.run_group(
+                ["sh", "-c", f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 60"],
+                tmp_path,
+                limit=30,
+            )
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+    assert _gone(int(pid_file.read_text()))
 
 
 # ---- adw 3.5.0: a Test that collects nothing is apparatus (spec item 11) --------------------
@@ -9096,6 +10671,100 @@ def test_prove_red_subcommand_proves_a_guard_test_by_its_mutation(tmp_path, caps
     assert capsys.readouterr().out.strip().splitlines() == [
         "PROVE-RED PASS: the guard mutation applied to src/app.py turns the step's tests red"
     ]
+
+
+# ---- the early red proof (adw 3.5.13 spec, Requirement 4) ---------------------------------------
+
+
+def _early_run(tmp_path, monkeypatch, files):
+    """A run at the point where the implementer has written `files` and nothing else, called from
+    its worktree. The plan names this interpreter's pytest, which the subcommand reads."""
+    plan = PLAN.replace("- Test: uv run pytest", f"- Test: {shlex.join(TEST_CMD)}")
+    repo, wt = start_wt(tmp_path, plan)
+    next_auto.step_begin(repo, 1)
+    for path, text in files.items():
+        (wt / path).parent.mkdir(parents=True, exist_ok=True)
+        (wt / path).write_text(text)
+    monkeypatch.chdir(wt)
+    return repo, wt
+
+
+def _red_proof(repo):
+    """The arguments of the command on the brief's last line, after the program and the script."""
+    line = (repo / ".next-auto" / "20260911-abc123" / "brief-1.md").read_text().splitlines()[-1]
+    assert line.startswith("Red proof: "), line
+    program, engine, *args = shlex.split(line.removeprefix("Red proof: "))
+    assert (program, engine) == ("python3", str(Path(next_auto.__file__).resolve()))
+    return args
+
+
+def test_the_red_proof_passes_on_the_failing_test_alone(tmp_path, monkeypatch, capsys):
+    files = {"tests/test_new.py": "from src import Y\n\n\ndef test_y():\n    assert Y == 2\n"}
+    repo, wt = _early_run(tmp_path, monkeypatch, files)
+    head = git(wt, "rev-parse", "HEAD").stdout
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), "prove-red", "1"]) == 0
+    assert capsys.readouterr().out == "PROVE-RED PASS: tests are red on base\n"
+    assert git(wt, "rev-parse", "HEAD").stdout == head
+    assert (wt / "src.py").read_text() == (repo / "src.py").read_text()
+
+
+def test_the_red_proof_refuses_a_test_that_passes_at_base(tmp_path, monkeypatch, capsys):
+    files = {"tests/test_new.py": "from src import X\n\n\ndef test_x():\n    assert X == 1\n"}
+    repo, _wt = _early_run(tmp_path, monkeypatch, files)
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), "prove-red", "1"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("PROVE-RED FAIL: ") and "PASS against the base commit" in out
+
+
+def test_the_red_proof_is_apparatus_for_a_package_under_an_undeclared_root(
+    tmp_path, monkeypatch, capsys
+):
+    """The `undeclared-package` row of the attribution cases above, run through the subcommand."""
+    files = {
+        "tests/test_new.py": "import newmod\n\n\ndef test_new():\n    assert newmod.Y == 2\n",
+        "lib/newmod/__init__.py": "",
+    }
+    repo, _wt = _early_run(tmp_path, monkeypatch, files)
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), "prove-red", "1"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("PROVE-RED APPARATUS: ") and "'newmod'" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize("module", ["src/newmod.py", "newmod/__init__.py", "scripts/newmod.py"])
+def test_the_red_proof_needs_the_empty_file_of_a_module_the_step_adds(
+    tmp_path, monkeypatch, capsys, module
+):
+    """Before the step's module exists no changed file carries its name, so the miss reads as
+    foreign; its empty file at the planned path makes it the step's, as the gate reads it."""
+    test = {"tests/test_new.py": "import newmod\n\n\ndef test_new():\n    assert newmod.Y == 2\n"}
+    repo, wt = _early_run(tmp_path, monkeypatch, test)
+    assert next_auto.main(["--root", str(repo), "prove-red", "1"]) == 2
+    (wt / module).parent.mkdir(exist_ok=True)
+    (wt / module).write_text("")
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), "prove-red", "1"]) == 0
+    assert capsys.readouterr().out == "PROVE-RED PASS: tests are red on base\n"
+
+
+def test_step_begin_ends_the_brief_with_the_red_proof_command(tmp_path, monkeypatch):
+    """The brief is the plan tool's, byte for byte, and one line after it; the command holds
+    absolute paths, quoted where a path needs it, and its arguments are the ones main takes."""
+    parent = tmp_path / "a dir"
+    parent.mkdir()
+    files = {"tests/test_new.py": "from src import Y\n\n\ndef test_y():\n    assert Y == 2\n"}
+    repo, wt = _early_run(parent, monkeypatch, files)
+    brief = (repo / ".next-auto" / "20260911-abc123" / "brief-1.md").read_text()
+    plan = next_plan.parse_plan((wt / "prompt_plan.md").read_text())
+    rendered = next_plan.render_brief(plan, 1)
+    assert brief.startswith(rendered) and brief.endswith("\n")
+    assert brief.removeprefix(rendered).strip("\n").count("\n") == 0
+    args = _red_proof(repo)
+    assert args == ["--root", str(repo.resolve()), "prove-red", "1"]
+    assert next_auto.main(args) == 0
 
 
 # ---- adw 3.5.0: check N judges Lint after Test and the counts (spec item 13) -------------
@@ -9906,13 +11575,13 @@ def plan_hash_cli(plan):
 
 
 def test_attended_commit_writes_the_plan_hash_and_the_run_key_into_the_result(tmp_path, capsys):
-    repo, control = record_repo(tmp_path)
-    attended_pass(repo)
+    repo, control = record_repo(tmp_path, plan_text=REQUIRED_RECORD_PLAN)
+    attended_pass(repo, mutants=[GOOD_MUTANT])
     set_done(repo, 1, "2 tests green, mutation killed both ways, CHECK PASS")
     assert next_auto.main(["--root", str(repo), "commit", "1"]) == 0
     capsys.readouterr()
     result = json.loads(attended_result(repo).read_text())
-    assert (result["sha"], result["mutation"]) == (head_sha(repo), "reported")
+    assert (result["sha"], result["mutation"]) == (head_sha(repo), "killed")
     assert result["plan"] == plan_hash_cli(repo / "prompt_plan.md")
     assert result["runkey"] == ATTENDED_SESSION_ID
     [call] = appends(control)
@@ -10175,7 +11844,7 @@ def shares_repo(tmp_path, mine, theirs, live="in-progress"):
 
 @pytest.mark.parametrize("live", ["in-progress", "check-record", "run-marker"])
 def test_r14_check_begin_refuses_beside_a_live_plan_sharing_a_class(tmp_path, live):
-    """rul-3c4db5a3fb: the Shares class check refuses a second builder on one resource."""
+    """The Shares class check refuses a second builder on one resource."""
     repo, other = shares_repo(tmp_path, "dapi, docs", "migration, dapi", live)
     rc, line = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
     assert (rc, line) == (
@@ -10211,7 +11880,7 @@ def test_r14_check_begin_names_every_class_the_two_plans_share(tmp_path):
     ],
 )
 def test_r14_check_begin_passes_where_nothing_is_shared(tmp_path, mine, theirs, live):
-    """rul-3c4db5a3fb: documents-only lanes never count, and a plan with no line shares nothing."""
+    """Documents-only lanes never count, and a plan with no line shares nothing."""
     repo, _other = shares_repo(tmp_path, mine, theirs, live)
     rc, line = next_auto.check_begin(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
     assert rc == 0, line
@@ -10308,7 +11977,7 @@ def preflight(tmp_path, monkeypatch, repo, pr_list):
 def test_r14_preflight_passes_beside_another_units_open_pull_request(
     tmp_path, monkeypatch, capsys, branch
 ):
-    """rul-a609ea8744: another unit's open next-auto PR refuses nothing."""
+    """Another unit's open next-auto PR refuses nothing."""
     repo = issue_repo(tmp_path, "DOC-1171")
     assert preflight(tmp_path, monkeypatch, repo, open_prs(branch)) == 0
     assert "PREFLIGHT OK" in capsys.readouterr().out
@@ -10317,7 +11986,7 @@ def test_r14_preflight_passes_beside_another_units_open_pull_request(
 def test_r14_preflight_refuses_beside_its_own_units_open_pull_request(
     tmp_path, monkeypatch, capsys
 ):
-    """rul-a609ea8744: preflight refuses only while a next-auto PR of the same unit is open."""
+    """Preflight refuses only while a next-auto PR of the same unit is open."""
     repo = issue_repo(tmp_path, "DOC-1171")
     pr_list = open_prs(
         "next-auto/doc-1170-the-night-timer-20261030-a1b2c3",
@@ -10359,7 +12028,7 @@ def test_r14_the_listing_reads_each_pull_requests_head_branch(tmp_path, monkeypa
 
 
 def test_r14_a_refused_begin_set_back_to_pending_frees_the_other_tree(tmp_path):
-    """rul-3c4db5a3fb, fix round: item 3 marks the step started before item 4's begin, and an
+    """The Shares check, fix round: item 3 marks the step started before item 4's begin, and an
     IN PROGRESS step counts as live, so a pane refused at its begin refuses the other pane's next
     begin until item 4's instruction sets its step back to pending."""
     repo, other = shares_repo(tmp_path, "dapi", "dapi", live="none")
@@ -10395,7 +12064,7 @@ def test_r14_a_plan_the_shares_check_cannot_read_is_one_line(tmp_path, capsys, m
 
 
 def test_r14_a_refused_fix_round_begin_leaves_the_step_done(tmp_path):
-    """rul-3c4db5a3fb, round 3: the boundary fix round begins a DONE step with no item 3; a
+    """The Shares check, round 3: the boundary fix round begins a DONE step with no item 3; a
     refusal writes no record, so the step stays DONE and blocks nobody, and the begin after the
     other tree clears is the fix round's, with fix_round set."""
     repo, other = shares_repo(tmp_path, "dapi", "dapi")
@@ -10490,7 +12159,7 @@ def test_start_checks_the_owner_after_never_auto_and_before_the_plan(
         "START FAILED: origin owner is 'other-org', not one of acme, ryanmat; "
         "auto runs only in repos they own"
     )
-    assert not (repo / ".next-auto").exists()
+    assert os.listdir(repo / ".next-auto") == ["result.json"]
     # the never-auto refusal still comes first
     monkeypatch.setattr(next_auto, "NEVER_AUTO", frozenset({"other-org/x"}))
     rc = next_auto.main(["--root", str(repo), "start", "prompt_plan.md", "--no-sync"])
@@ -10983,7 +12652,7 @@ def test_no_pr_hand_back_runs_the_record_commit_and_sync_and_appends_no_pr_opene
 
 def test_factory_stream_regex_reads_the_no_pr_line_with_an_empty_pr_group():
     """factory/stream.py's form, quoted from the carries spec's 1(d) (read 2026-11-03): the
-    dark factory books a hand-back night as ok with no pr_number."""
+    factory books a hand-back night as ok with no pr_number."""
     assert next_auto.NO_PR_SUFFIX == NO_PR_LINE
     m = STREAM_STOP_RE.search(f"RUN STOPPED BLOCKED (decision) at step 1 {NO_PR_LINE}\n")
     assert m and m.group(2) is None
@@ -10997,13 +12666,16 @@ def test_factory_stream_regex_reads_the_no_pr_line_with_an_empty_pr_group():
 REVIEW_SKIPPED_LINE = "Review skipped: budget; the step is committed and gate-passed, not reviewed"
 
 
-def _one_committed_step_run(tmp_path):
+def _one_committed_step_run(tmp_path, review=True):
     """A run with step 1 committed (state["steps"] as commit_run writes it), step 2 still
     PENDING and no verdict file in the run dir: the 2026-11-04 factory night at its
     budget stop (run 20261104-563fbb, read on devbox 2026-11-07), where `commit 61` had landed
-    and the coordinator ended its turn before `review-package` and `wrap-up`."""
+    and the coordinator ended its turn before `review-package` and `wrap-up`. With `review`
+    False the run was started with the reviewer off."""
     repo, origin = make_repo(tmp_path)
-    state = next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    state = next_auto.start(
+        repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False, review=review
+    )
     next_auto.step_begin(repo, 1)
     next_auto.set_step(repo, 1, "done", "a")
     record_committed_step(repo, 1)
@@ -11057,12 +12729,7 @@ def test_r2_wrap_up_refuses_review_skipped_when_every_committed_step_was_reviewe
     """I3: the marker cannot dress a reviewed run. Nothing happens before the refusal: no
     plan commit, no push, no gh call, and the marker stays so the run is still live."""
     repo, origin, state = _one_committed_step_run(tmp_path)
-    (Path(state["run_dir"]) / "verdict-1-1.json").write_text(
-        json.dumps(
-            {"head": "0" * 40, "verdict": "Approved", "reviewer": "adw:next-reviewer",
-             "model": "opus", "round": 1}
-        )
-    )
+    _first_round_verdict(state, 1)
     calls = []
     monkeypatch.setattr(next_auto, "gh", fake_gh(calls))
     monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
@@ -11097,26 +12764,271 @@ def test_r2_wrap_up_review_skipped_takes_only_the_closed_set(tmp_path, capsys):
     assert words == {"budget", "turns", "context"}
 
 
-def test_r2_wrap_up_without_the_flag_writes_no_marker_anywhere(tmp_path, monkeypatch, capsys):
-    repo, _origin, state = _one_committed_step_run(tmp_path)
+REVIEW_UNSTATED_LINE = REVIEW_SKIPPED_LINE.replace("budget", "unstated")
+REVIEW_OFF_LINE = "Review off: the steps are committed and gate-passed, not reviewed"
+
+
+def _round_verdict(state, n, round_, verdict="Approved"):
+    """Step n's verdict file for a round over the worktree's HEAD, the keys record_verdict
+    writes for a run."""
+    (Path(state["run_dir"]) / f"verdict-{n}-{round_}.json").write_text(
+        json.dumps(
+            {"head": head_sha(state["worktree"]), "verdict": verdict,
+             "reviewer": "adw:next-reviewer", "model": "opus", "round": round_, "open_minor": []}
+        )
+    )  # fmt: skip
+
+
+def _first_round_verdict(state, n):
+    _round_verdict(state, n, 1)
+
+
+def _plain_wrap_up(repo, state, monkeypatch, capsys):
+    """`wrap-up` with no flag: its first line, the pull request's title and the first line of
+    each body."""
     calls = []
     monkeypatch.setattr(next_auto, "gh", fake_gh_visibility(calls, private=True))
     monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
-    saved = _spy_save_state(monkeypatch)
     rc = next_auto.main(["--root", str(repo), "wrap-up"])
     out = capsys.readouterr()
     assert rc == 0, out.err
-    assert out.out.splitlines()[0] == "RUN STOPPED stopped after 1 of 2 steps PR #7"
-    assert "review_skipped" not in saved[-1]
     pr = next(c for c in calls if c[:2] == ["pr", "create"])
-    title = pr[pr.index("--title") + 1]
-    assert title == "next-auto run 20260911-abc123: stopped after 1 of 2 steps"
-    body = Path(pr[pr.index("--body-file") + 1]).read_text()
-    assert body.startswith("# next-auto run 20260911-abc123\n")
-    assert "Review skipped" not in body
-    pr_body = (Path(state["run_dir"]) / next_auto.PR_BODY_NAME).read_text()
-    assert pr_body.startswith("# next-auto run 20260911-abc123\n")
-    assert "Review skipped" not in pr_body
+    bodies = (
+        Path(pr[pr.index("--body-file") + 1]),
+        Path(state["run_dir"]) / next_auto.PR_BODY_NAME,
+    )
+    firsts = [path.read_text().splitlines()[0] for path in bodies]
+    return out.out.splitlines()[0], pr[pr.index("--title") + 1], firsts
+
+
+STOPPED = "stopped after 1 of 2 steps"
+
+
+@pytest.mark.parametrize(
+    ("review", "suffix", "line"),
+    [
+        (True, " (review skipped: unstated)", REVIEW_UNSTATED_LINE),
+        (False, " (review off)", REVIEW_OFF_LINE),
+    ],
+    ids=["unstated", "no-review"],
+)
+def test_r2_plain_wrap_up_marks_an_unreviewed_run_itself(
+    tmp_path, monkeypatch, capsys, review, suffix, line
+):
+    """adw 3.5.13 (spec Requirement 2, I2): the verdict files decide the marker, so a wrap-up
+    nobody told about the missing review still marks the title, the bodies and the stop line."""
+    repo, _origin, state = _one_committed_step_run(tmp_path, review=review)
+    stop, title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED}{suffix} PR #7"
+    assert title == f"next-auto run 20260911-abc123: {STOPPED}{suffix}"
+    assert firsts == [line, line]
+
+
+@pytest.mark.parametrize("review", [True, False], ids=["reviewed", "started-no-review"])
+def test_r2_wrap_up_writes_no_marker_when_every_committed_step_has_a_verdict(
+    tmp_path, monkeypatch, capsys, review
+):
+    repo, _origin, state = _one_committed_step_run(tmp_path, review=review)
+    _first_round_verdict(state, 1)
+    saved = _spy_save_state(monkeypatch)
+    stop, title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} PR #7"
+    assert title == f"next-auto run 20260911-abc123: {STOPPED}"
+    assert firsts == ["# next-auto run 20260911-abc123"] * 2
+    assert "review_skipped" not in saved[-1]
+
+
+def test_r2_wrap_up_marks_a_run_with_one_step_reviewed_and_one_not(tmp_path, monkeypatch, capsys):
+    repo, _origin, state = _one_committed_step_run(tmp_path)
+    _first_round_verdict(state, 1)
+    next_auto.step_begin(repo, 2)
+    next_auto.set_step(repo, 2, "done", "b")
+    record_committed_step(repo, 2)
+    stop, _title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == "RUN STOPPED completed 2 steps (review skipped: unstated) PR #7"
+    assert firsts == [REVIEW_UNSTATED_LINE] * 2
+
+
+def test_r2_wrap_up_refuses_review_skipped_on_a_run_started_with_no_review(
+    tmp_path, monkeypatch, capsys
+):
+    repo, _origin, state = _one_committed_step_run(tmp_path, review=False)
+    calls = []
+    monkeypatch.setattr(next_auto, "gh", fake_gh(calls))
+    monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
+    rc = next_auto.main(["--root", str(repo), "wrap-up", "--review-skipped", "budget"])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert out.err.strip() == "WRAP-UP REFUSED: --review-skipped on a run started with no-review"
+    assert out.out == "" and calls == []
+    assert "review_skipped" not in next_auto.load_state(repo)
+    assert not (Path(state["run_dir"]) / "summary.md").exists()
+
+
+REVIEW_OPEN_LINE = (
+    "Review open: the steps are committed and gate-passed, and the last commit of at least one "
+    "has no approving review"
+)
+
+
+def _land(state, n, name):
+    """A commit in the run's worktree recorded as step n's latest, as commit_run records it."""
+    wt = Path(state["worktree"])
+    (wt / f"{name}.txt").write_text(name)
+    next_auto.stage_all(wt)
+    record_committed_step(Path(state["root"]), n, next_auto.commit_step(wt, n, name))
+
+
+def _landed_run(tmp_path, review=True):
+    """_one_committed_step_run with a commit of its own for step 1."""
+    repo, _origin, state = _one_committed_step_run(tmp_path, review=review)
+    _land(state, 1, "first")
+    return repo, state
+
+
+@pytest.mark.parametrize("review", [True, False], ids=["reviewed", "started-no-review"])
+@pytest.mark.parametrize("shape", ["needs-fixes", "fix-unreviewed", "approved-then-changed"])
+def test_r2_wrap_up_marks_a_run_whose_last_commit_has_no_approving_review(
+    tmp_path, monkeypatch, capsys, shape, review
+):
+    """The latest round decides, and only for the commit it covers: a run left at NeedsFixes and
+    one whose fix commit nobody reviewed again each say so on every surface."""
+    repo, state = _landed_run(tmp_path, review=review)
+    _round_verdict(state, 1, 1, "Approved" if shape == "approved-then-changed" else "NeedsFixes")
+    if shape != "needs-fixes":
+        _land(state, 1, "fix")
+    saved = _spy_save_state(monkeypatch)
+    stop, title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} (review open) PR #7"
+    assert title == f"next-auto run 20260911-abc123: {STOPPED} (review open)"
+    assert firsts == [REVIEW_OPEN_LINE] * 2
+    assert saved[-1]["review_skipped"] == "open"
+
+
+def test_r2_wrap_up_reads_the_latest_round_by_its_number(tmp_path, monkeypatch, capsys):
+    """Round 10 follows round 9, which a sort of the file names would put last."""
+    repo, state = _landed_run(tmp_path)
+    for round_ in range(1, 10):
+        _round_verdict(state, 1, round_, "NeedsFixes")
+    _land(state, 1, "fix")
+    _round_verdict(state, 1, 10)
+    stop, _title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} PR #7"
+    assert firsts == ["# next-auto run 20260911-abc123"] * 2
+
+
+def test_r2_a_verdict_on_a_later_head_covers_the_steps_commit(tmp_path, monkeypatch, capsys):
+    """The coordinator may commit the record before the review, so the head it passes can sit
+    past the step's own commit."""
+    repo, state = _landed_run(tmp_path)
+    wt = Path(state["worktree"])
+    git(wt, "commit", "-q", "--allow-empty", "-m", "chore(record): fixture")
+    _first_round_verdict(state, 1)
+    stop, _title, _firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} PR #7"
+
+
+def test_r2_wrap_up_reads_a_broken_verdict_file_as_an_open_review(tmp_path, monkeypatch, capsys):
+    repo, state = _landed_run(tmp_path)
+    (Path(state["run_dir"]) / "verdict-1-1.json").write_text("{")
+    stop, _title, _firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} (review open) PR #7"
+
+
+def test_r2_an_open_review_wins_over_an_unreviewed_step_and_over_the_flag(
+    tmp_path, monkeypatch, capsys
+):
+    """A verdict that stands against a commit says more than why another was not reviewed, and
+    the flag is taken, since a refusal here would sit between the commit and the wrap-up."""
+    repo, state = _landed_run(tmp_path)
+    _round_verdict(state, 1, 1, "NeedsFixes")
+    next_auto.step_begin(repo, 2)
+    next_auto.set_step(repo, 2, "done", "b")
+    _land(state, 2, "second")
+    calls = []
+    monkeypatch.setattr(next_auto, "gh", fake_gh_visibility(calls, private=True))
+    monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
+    rc = next_auto.main(["--root", str(repo), "wrap-up", "--review-skipped", "budget"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert out.out.splitlines()[0] == "RUN STOPPED completed 2 steps (review open) PR #7"
+
+
+def test_r2_a_saved_open_is_read_again_from_the_verdict_files(tmp_path, monkeypatch, capsys):
+    """The first wrap-up saves `open` and fails at its push; step 1 is then approved and step 2
+    still has no review, so the second says that and not the saved word."""
+    repo, state = _landed_run(tmp_path)
+    _round_verdict(state, 1, 1, "NeedsFixes")
+    next_auto.step_begin(repo, 2)
+    next_auto.set_step(repo, 2, "done", "b")
+    _land(state, 2, "second")
+    origin = git(repo, "remote", "get-url", "origin").stdout.strip()
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    monkeypatch.setattr(next_auto, "gh", fake_gh([]))
+    with pytest.raises(RuntimeError, match="push"):
+        next_auto.wrap_up(repo, repo_slug="ryanmat/fixture")
+    assert next_auto.load_state(repo)["review_skipped"] == "open"
+    git(repo, "remote", "set-url", "origin", origin)
+    _round_verdict(state, 1, 2)
+    stop, _title, _firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == "RUN STOPPED completed 2 steps (review skipped: unstated) PR #7"
+
+
+def test_r2_a_step_reverted_whole_and_committed_again_reads_as_unreviewed(
+    tmp_path, monkeypatch, capsys
+):
+    """A verdict judges a commit, so the revert that drops the commit drops the step's verdict
+    files, and no other step's."""
+    repo, wt = start_wt(tmp_path)
+    run_step_one(repo, wt)
+    state = next_auto.load_state(repo)
+    run_dir = Path(state["run_dir"])
+    for n, round_ in ((1, 1), (1, 2), (11, 1)):
+        _round_verdict(state, n, round_)
+    next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    assert next_auto.main(["--root", str(repo), "revert", "1"]) == 0
+    assert [path.name for path in run_dir.glob("verdict-*")] == ["verdict-11-1.json"]
+    run_step_one(repo, wt)
+    capsys.readouterr()
+    stop, _title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    assert stop == f"RUN STOPPED {STOPPED} (review skipped: unstated) PR #7"
+    assert firsts == [REVIEW_UNSTATED_LINE] * 2
+
+
+def test_r2_a_hand_back_carries_no_marker_on_a_run_started_with_no_review(
+    tmp_path, monkeypatch, capsys
+):
+    """No step was committed, so there is none whose review could be missing."""
+    repo, _origin, state = _no_step_run(tmp_path)
+    next_auto.save_state(dict(next_auto.load_state(repo), review="off"))
+    monkeypatch.setattr(next_auto, "gh", fake_gh([]))
+    assert next_auto.main(["--root", str(repo), "wrap-up"]) == 0
+    assert "review" not in capsys.readouterr().out
+    assert (Path(state["run_dir"]) / "summary.md").read_text().startswith("# next-auto run")
+
+
+@pytest.mark.parametrize("reviewed", [False, True], ids=["still-unreviewed", "reviewed-between"])
+def test_r2_a_plain_wrap_up_run_again_after_a_failed_push_follows_the_verdict_files(
+    tmp_path, monkeypatch, capsys, reviewed
+):
+    """The word is saved before the push, so the re-run says the same; a review recorded between
+    the two takes the marker off, since the files decide."""
+    repo, origin, state = _one_committed_step_run(tmp_path)
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    monkeypatch.setattr(next_auto, "gh", fake_gh([]))
+    with pytest.raises(RuntimeError, match="push"):
+        next_auto.wrap_up(repo, repo_slug="ryanmat/fixture")
+    assert next_auto.load_state(repo)["review_skipped"] == "unstated"
+    git(repo, "remote", "set-url", "origin", str(origin))
+    if reviewed:
+        _first_round_verdict(state, 1)
+    stop, _title, firsts = _plain_wrap_up(repo, state, monkeypatch, capsys)
+    if reviewed:
+        assert stop == f"RUN STOPPED {STOPPED} PR #7"
+        assert firsts == ["# next-auto run 20260911-abc123"] * 2
+    else:
+        assert stop == f"RUN STOPPED {STOPPED} (review skipped: unstated) PR #7"
+        assert firsts == [REVIEW_UNSTATED_LINE] * 2
 
 
 def test_r2_a_wrap_up_re_run_after_a_failed_push_keeps_the_marker_on_title_and_stop_line(
@@ -11166,11 +13078,803 @@ def test_r2_wrap_up_refuses_review_skipped_on_a_run_that_committed_no_step(
     assert not (Path(state["run_dir"]) / "summary.md").exists()
 
 
+# ---- adw 3.5.13: the run result file (spec Requirement 3) --------------------------------------
+
+RESULT_KEYS = {
+    "schema", "plugin_version", "event", "written_at", "outcome", "reason", "run_id", "branch",
+    "plan", "steps", "review", "review_why", "pr", "record_failure",
+}  # fmt: skip
+NO_RUN = dict.fromkeys(
+    ("run_id", "branch", "plan", "steps", "review", "review_why", "pr", "record_failure")
+)
+
+
+def _outcome(repo):
+    """The result file, held to the schema every write keeps (spec I3)."""
+    body = json.loads((repo / ".next-auto" / "result.json").read_text(encoding="utf-8"))
+    assert set(body) == RESULT_KEYS
+    assert body["schema"] == 1 and body["outcome"] in next_auto.RESULT_OUTCOMES
+    return body
+
+
+def _fields(body, keys):
+    return {key: body[key] for key in keys}
+
+
+def test_the_result_schema_is_one_version_and_fourteen_outcome_words():
+    assert next_auto.RESULT_SCHEMA == 1
+    assert next_auto.RESULT_OUTCOMES == (
+        "preflight_ok", "preflight_refused", "preflight_failed", "start_failed", "running",
+        "completed", "stopped_partial", "stopped_before_any", "blocked_apparatus",
+        "blocked_decision", "failed_step", "wrap_up_refused", "wrap_up_failed", "attended",
+    )  # fmt: skip
+
+
+def test_write_outcome_with_no_run_writes_every_key_and_nulls_the_runs(tmp_path):
+    repo, _ = make_repo(tmp_path)
+    next_auto.write_outcome(repo, "preflight", "preflight_refused", reason="x")
+    body = _outcome(repo)
+    manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
+    assert _fields(body, ("plugin_version", "event", "outcome", "reason")) == {
+        "plugin_version": manifest["version"],
+        "event": "preflight",
+        "outcome": "preflight_refused",
+        "reason": "x",
+    }
+    assert _fields(body, NO_RUN) == NO_RUN
+    written = datetime.fromisoformat(body["written_at"])
+    assert written.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - written) < timedelta(minutes=5)
+
+
+def test_write_outcome_names_no_version_when_the_manifest_cannot_be_read(tmp_path, monkeypatch):
+    repo, _ = make_repo(tmp_path)
+    monkeypatch.setattr(next_auto, "PLUGIN_ROOT", tmp_path / "missing")
+    next_auto.write_outcome(repo, "preflight", "preflight_ok")
+    assert _outcome(repo)["plugin_version"] is None
+
+
+def test_write_outcome_refuses_a_word_outside_the_set_and_writes_nothing(tmp_path):
+    repo, _ = make_repo(tmp_path)
+    with pytest.raises(ValueError, match="unknown outcome 'finished'"):
+        next_auto.write_outcome(repo, "wrap-up", "finished")
+    assert not next_auto.outcome_path(repo).exists()
+
+
+def test_a_failed_write_leaves_the_earlier_result_file_whole(tmp_path, monkeypatch):
+    """A reader sees one file or the other: the new one is written beside it and moved over it,
+    and a move that fails leaves nothing behind."""
+    repo, _ = make_repo(tmp_path)
+    next_auto.write_outcome(repo, "preflight", "preflight_ok")
+    before = next_auto.outcome_path(repo).read_bytes()
+
+    def no_move(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", no_move)
+    with pytest.raises(OSError, match="disk full"):
+        next_auto.write_outcome(repo, "preflight", "preflight_refused", reason="x")
+    assert next_auto.outcome_path(repo).read_bytes() == before
+    assert os.listdir(repo / ".next-auto") == ["result.json"]
+
+
+def test_write_outcome_leaves_a_fresh_clone_clean(tmp_path):
+    _repo, origin = make_repo(tmp_path)
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    next_auto.write_outcome(clone, "preflight", "preflight_ok")
+    assert _outcome(clone)["outcome"] == "preflight_ok"
+    assert git(clone, "status", "--porcelain").stdout == ""
+
+
+def test_write_outcome_reads_a_live_run_from_its_plan_results_and_verdicts(tmp_path):
+    """Step 1 is committed and reviewed, step 2 begun, and the plan's third step untouched, so
+    it is counted and not listed."""
+    plan = PLAN.replace(
+        "## Decisions",
+        "### Step 3: third\nStatus: PENDING\nEval: no\nMutation: n/a (docs only)\nSize: 10\n"
+        "Third step.\n\n## Decisions",
+    )
+    repo, wt = start_wt(tmp_path, plan=plan)
+    run_step_one(repo, wt)
+    state = next_auto.load_state(repo)
+    result = next_auto.run_result_path(state, 1)
+    result.write_text(json.dumps({**json.loads(result.read_text()), "mutation": "killed"}))
+    _first_round_verdict(state, 1)
+    next_auto.step_begin(repo, 2)
+    next_auto.write_outcome(repo, "commit", "running")
+    body = _outcome(repo)
+    assert _fields(body, ("run_id", "branch", "plan", "reason", "pr")) == {
+        "run_id": "20260911-abc123",
+        "branch": state["branch"],
+        "plan": "prompt_plan.md",
+        "reason": None,
+        "pr": None,
+    }
+    assert body["steps"] == {
+        "total": 3,
+        "done": 1,
+        "touched": [
+            {"n": 1, "state": "DONE", "mutation": "killed", "reviewed": True},
+            {"n": 2, "state": "IN PROGRESS", "mutation": None, "reviewed": False},
+        ],
+    }
+
+
+def _preflight_repo(tmp_path, monkeypatch, prs=(), warning=False):
+    """A repo whose preflight reaches its last check, with `prs` as gh's open pull requests."""
+    repo, _ = _warning_repo(tmp_path) if warning else make_repo(tmp_path)
+    git(repo, "remote", "set-url", "origin", "https://github.com/ryanmat/thing.git")
+    view = {"isFork": False, "defaultBranchRef": {"name": "main"}}
+    monkeypatch.setattr(next_auto, "gh_repo_view", lambda _root: view)
+    monkeypatch.setattr(next_auto, "list_next_auto_prs", lambda _root: (list(prs), ""))
+    monkeypatch.setattr(next_auto, "gh", lambda *_a, **_k: "")
+    return repo
+
+
+def _preflight_outcome(repo, capsys):
+    """Preflight through the CLI: its exit code, what it printed on each stream, the file."""
+    capsys.readouterr()
+    rc = next_auto.main(["--root", str(repo), "preflight", "prompt_plan.md"])
+    out = capsys.readouterr()
+    body = _outcome(repo)
+    assert body["event"] == "preflight" and _fields(body, NO_RUN) == NO_RUN
+    return rc, out, body
+
+
+def test_preflight_leaves_a_refusal_with_the_line_it_printed(tmp_path, capsys):
+    repo, _ = make_repo(tmp_path)
+    git(repo, "remote", "set-url", "origin", "https://github.com/other-org/thing.git")
+    rc, out, body = _preflight_outcome(repo, capsys)
+    line = (
+        "PREFLIGHT REFUSED: origin owner is 'other-org', not one of acme, ryanmat; "
+        "auto runs only in repos they own"
+    )
+    assert (rc, out.out, out.err) == (1, "", f"{line}\n")
+    assert (body["outcome"], body["reason"]) == ("preflight_refused", line)
+
+
+@pytest.mark.parametrize("break_it", ["denylist", "no-plan"])
+def test_preflight_leaves_each_early_refusal(tmp_path, capsys, monkeypatch, break_it):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+    if break_it == "denylist":
+        git(repo, "remote", "set-url", "origin", "https://github.com/ryanmat/never-one.git")
+    else:
+        (repo / "prompt_plan.md").unlink()
+    rc, out, body = _preflight_outcome(repo, capsys)
+    assert (rc, body["outcome"]) == (1, "preflight_refused")
+    assert body["reason"] == out.err.strip() != ""
+
+
+def test_preflight_leaves_a_gh_failure_as_failed(tmp_path, capsys, monkeypatch):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+
+    def no_gh(_root):
+        raise RuntimeError("gh repo view failed: not logged in")
+
+    monkeypatch.setattr(next_auto, "gh_repo_view", no_gh)
+    rc, out, body = _preflight_outcome(repo, capsys)
+    line = "PREFLIGHT FAILED gh: gh repo view failed: not logged in"
+    assert (rc, out.err) == (1, f"{line}\n")
+    assert (body["outcome"], body["reason"]) == ("preflight_failed", line)
+
+
+def test_a_clean_preflight_replaces_an_earlier_runs_file(tmp_path, capsys, monkeypatch):
+    """The warnings it printed ride in the reason, in print order across the two streams."""
+    repo = _preflight_repo(tmp_path, monkeypatch, warning=True)
+    next_auto.write_outcome(repo, "wrap-up", "completed", reason="completed 2 steps")
+    rc, out, body = _preflight_outcome(repo, capsys)
+    assert (rc, out.out, out.err) == (
+        0, "PREFLIGHT OK\n", f"PREFLIGHT WARN {PYPROJECT_WARNING}\n"
+    )  # fmt: skip
+    assert (body["outcome"], body["reason"]) == (
+        "preflight_ok",
+        f"PREFLIGHT WARN {PYPROJECT_WARNING}\nPREFLIGHT OK",
+    )
+
+
+def test_preflight_leaves_every_reason_in_print_order(tmp_path, capsys, monkeypatch):
+    repo = _preflight_repo(tmp_path, monkeypatch, prs=[(30, "next-auto/x-20261030-a1b2c3")])
+    (repo / "dirty.txt").write_text("uncommitted\n")
+    rc, out, body = _preflight_outcome(repo, capsys)
+    lines = out.err.splitlines()
+    assert rc == 1 and len(lines) == 2
+    assert all(line.startswith("PREFLIGHT REFUSED: ") for line in lines)
+    assert (body["outcome"], body["reason"]) == ("preflight_refused", "\n".join(lines))
+
+
+def test_a_preflight_refused_beside_a_live_run_leaves_no_run_fields(tmp_path, capsys, monkeypatch):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+    next_auto.start(repo, "prompt_plan.md", "main", run_id="20260911-abc123", sync=False)
+    rc, _out, body = _preflight_outcome(repo, capsys)
+    assert (rc, body["outcome"]) == (1, "preflight_refused")
+
+
+@pytest.mark.parametrize("text", ["the checks fell over", ""])
+def test_preflight_leaves_an_unhandled_exception_as_failed_and_raises_it(
+    tmp_path, capsys, monkeypatch, text
+):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError(text) if text else OSError()
+
+    monkeypatch.setattr(next_auto, "preflight_checks", broken)
+    with pytest.raises((RuntimeError, OSError)):
+        next_auto.main(["--root", str(repo), "preflight", "prompt_plan.md"])
+    body = _outcome(repo)
+    assert (body["event"], body["outcome"]) == ("preflight", "preflight_failed")
+    assert body["reason"] == (text or "OSError()")
+
+
+def test_a_result_file_that_cannot_be_written_costs_the_command_one_line(
+    tmp_path, capsys, monkeypatch
+):
+    """The command's own lines and exit code stand; the file is evidence beside them."""
+    repo = _preflight_repo(tmp_path, monkeypatch)
+    (repo / ".next-auto").write_text("a file where the directory goes\n")
+    next_auto.ensure_ignored(repo, ".next-auto")
+    rc = next_auto.main(["--root", str(repo), "preflight", "prompt_plan.md"])
+    out = capsys.readouterr()
+    assert (rc, out.out) == (0, "PREFLIGHT OK\n")
+    [line] = out.err.splitlines()
+    assert line.startswith("RESULT FILE NOT WRITTEN: ")
+
+
+def _start_failed(repo, capsys, plan="prompt_plan.md"):
+    """A start through the CLI that fails: its one line, which the file carries, and no run."""
+    capsys.readouterr()
+    rc = next_auto.main(["--root", str(repo), "start", plan, "--no-sync"])
+    line = capsys.readouterr().err.rstrip("\n")
+    body = _outcome(repo)
+    assert rc == 1 and line.startswith("START FAILED")
+    assert _fields(body, ("event", "outcome", "reason")) == {
+        "event": "start", "outcome": "start_failed", "reason": line,
+    }  # fmt: skip
+    assert _fields(body, NO_RUN) == NO_RUN
+    assert next_auto.find_state_file(repo) is None
+    return line
+
+
+@pytest.mark.parametrize("why", ["denylist", "owner", "plan", "approval", "shares", "gh", "run"])
+def test_start_leaves_each_failure_with_the_line_it_printed(tmp_path, capsys, monkeypatch, why):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+
+    def raises(text):
+        def _raise(*_args, **_kwargs):
+            raise RuntimeError(text)
+
+        return _raise
+
+    if why in ("denylist", "owner"):
+        slug = "ryanmat/never-one" if why == "denylist" else "other-org/thing"
+        git(repo, "remote", "set-url", "origin", f"https://github.com/{slug}.git")
+    elif why == "approval":
+        monkeypatch.setattr(next_auto, "plan_approval", lambda *_a: (2, "record approved exited 3"))
+    elif why == "shares":
+        monkeypatch.setattr(next_auto, "shares_conflict", lambda *_a: "another tree is live")
+    elif why == "gh":
+        monkeypatch.setattr(next_auto, "gh_repo_view", raises("not logged in"))
+    elif why == "run":
+        monkeypatch.setattr(next_auto, "start", raises("uv sync --locked failed"))
+    line = _start_failed(repo, capsys, "missing.md" if why == "plan" else "prompt_plan.md")
+    says = {
+        "denylist": "never an unattended target", "owner": "origin owner is 'other-org'",
+        "plan": "no plan at", "approval": "record approved exited 3",
+        "shares": "another tree is live", "gh": "START FAILED gh: not logged in",
+        "run": "uv sync --locked failed",
+    }  # fmt: skip
+    assert says[why] in line
+
+
+def test_start_leaves_an_unreadable_plan_beside_it_as_failed(tmp_path, capsys, monkeypatch):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+
+    def no_text(_root, _plan):
+        raise OSError("cannot read the other plan")
+
+    monkeypatch.setattr(next_auto, "shares_conflict", no_text)
+    assert "cannot read the other plan" in _start_failed(repo, capsys)
+
+
+def test_start_leaves_an_unhandled_exception_as_failed_and_raises_it(tmp_path, monkeypatch):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("start fell over")
+
+    monkeypatch.setattr(next_auto, "start", broken)
+    with pytest.raises(ValueError, match="start fell over"):
+        next_auto.main(["--root", str(repo), "start", "prompt_plan.md", "--no-sync"])
+    body = _outcome(repo)
+    assert (body["event"], body["outcome"]) == ("start", "start_failed")
+    assert body["reason"] == "start fell over"
+
+
+@pytest.mark.parametrize("review", [None, "off"], ids=["reviewed", "no-review"])
+def test_start_leaves_a_running_file(tmp_path, capsys, monkeypatch, review):
+    repo = _preflight_repo(tmp_path, monkeypatch)
+    flags = [] if review is None else ["--no-review"]
+    argv = ["--root", str(repo), "start", "prompt_plan.md", "--no-sync", *flags]
+    assert next_auto.main(argv) == 0
+    state = next_auto.load_state(repo)
+    assert capsys.readouterr().out == f"RUN STARTED {state['run_id']}\n{next_auto.GOAL_LINE}\n"
+    body = _outcome(repo)
+    assert _fields(body, ("event", "outcome", "reason", "run_id", "branch", "plan")) == {
+        "event": "start",
+        "outcome": "running",
+        "reason": None,
+        "run_id": state["run_id"],
+        "branch": state["branch"],
+        "plan": "prompt_plan.md",
+    }
+    assert body["steps"] == {"total": 2, "done": 0, "touched": []}
+    assert (body["review"], body["review_why"]) == (review, None)
+
+
+def test_a_runs_step_commands_keep_the_file_current(tmp_path, capsys):
+    """`set 1 done` and `commit 1` on a gated step, then `revert 2` and `set 2 failed`: each
+    rewrites the file after its work, still running."""
+    repo, wt = start_wt(tmp_path)
+
+    def ran(*argv):
+        assert next_auto.main(["--root", str(repo), *argv]) == 0, capsys.readouterr().err
+        body = _outcome(repo)
+        assert (body["event"], body["outcome"]) == (argv[0], "running")
+        return body["steps"]
+
+    next_auto.step_begin(repo, 1, test_cmd=TEST_CMD)
+    good_step(wt)
+    assert next_auto.gate(repo, 1, test_cmd=TEST_CMD, lint_cmd=LINT_OK)[0]
+    note = tmp_path / "note.txt"
+    note.write_text("red then green")
+    first = {"n": 1, "state": "DONE", "mutation": "n/a", "reviewed": False}
+    landed = {"total": 2, "done": 1, "touched": [first]}
+    assert ran("set", "1", "done", "--note-file", str(note)) == landed
+    assert ran("commit", "1") == landed
+    next_auto.step_begin(repo, 2, test_cmd=TEST_CMD)
+    second = {"n": 2, "state": "IN PROGRESS", "mutation": None, "reviewed": False}
+    assert ran("revert", "2")["touched"] == [first, second]
+    assert ran("set", "2", "failed", "--note-file", str(note))["touched"] == [
+        first, dict(second, state="FAILED")
+    ]  # fmt: skip
+
+
+def _attended_command(repo, capsys, *argv, rc=0):
+    """An attended subcommand through the CLI: its exit code asserted, its printed text."""
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), *argv]) == rc
+    out = capsys.readouterr()
+    return (out.out or out.err).strip()
+
+
+ATTENDED_NULLS = ("run_id", "review", "review_why", "pr", "record_failure", "reason")
+
+
+def test_the_attended_commit_and_set_leave_the_step_they_acted_on(tmp_path, capsys):
+    repo = _guard_repo(tmp_path, None, REQUIRED_PLAN)
+    attended_pass(repo, 1, _app_first_round, [_flag(KILLING_MUTANT)])
+    note = tmp_path / "note.txt"
+    note.write_text("red then green")
+    done = ("set", "1", "done", "--note-file", str(note))
+    assert _attended_command(repo, capsys, *done) == "SET step 1 done"
+    entry = {"n": 1, "state": "DONE", "mutation": "killed", "reviewed": None}
+    for event in ("set", "commit"):
+        if event == "commit":
+            line = _attended_command(repo, capsys, "commit", "1")
+            assert line == f"COMMIT {head_sha(repo)}"
+        body = _outcome(repo)
+        assert _fields(body, ("event", "outcome", "branch", "plan", "steps")) == {
+            "event": event,
+            "outcome": "attended",
+            "branch": "main",
+            "plan": "prompt_plan.md",
+            "steps": {"total": 2, "done": 1, "touched": [entry]},
+        }
+        assert _fields(body, ATTENDED_NULLS) == dict.fromkeys(ATTENDED_NULLS)
+    assert git(repo, "status", "--porcelain").stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("word", "status"),
+    [
+        ("in-progress", "IN PROGRESS"),
+        ("pending", "PENDING"),
+        ("failed", "FAILED (the note)"),
+        ("blocked-decision", "BLOCKED (decision: the note)"),
+        ("blocked-apparatus", "BLOCKED (apparatus: the note)"),
+    ],
+)
+def test_the_attended_set_takes_every_state_commands_next_passes_it(tmp_path, capsys, word, status):
+    """With no run live each state reaches the plan as next_plan.py set writes it, and the
+    result file."""
+    repo, _ = make_repo(tmp_path)
+    note = tmp_path / "note.txt"
+    note.write_text("the note")
+    flags = ["--note-file", str(note)] if "note" in status else []
+    plan = repo / "prompt_plan.md"
+    text = "the note" if flags else ""
+    expected = next_auto.next_plan.set_status_bytes(plan.read_bytes(), 2, word, text)
+    assert _attended_command(repo, capsys, "set", "2", word, *flags) == f"SET step 2 {word}"
+    assert plan.read_bytes() == expected and f"Status: {status}\n".encode() in expected
+    body = _outcome(repo)
+    assert (body["event"], body["outcome"]) == ("set", "attended")
+    assert [(t["n"], t["state"]) for t in body["steps"]["touched"]] == [(2, status.split(" (")[0])]
+
+
+def test_an_attended_set_reads_no_mutation_from_a_result_file_a_commit_used(tmp_path, capsys):
+    """An earlier plan's result-2.json, committed with its own step 2, says nothing about this
+    plan's step 2, which has no check result; and a detached HEAD names no branch."""
+    repo, _ = make_repo(tmp_path)
+    old = attended_result(repo, 2)
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps(dict(RESULT_FIXTURE, mutation="killed", sha="0" * 40)))
+    git(repo, "checkout", "-q", "--detach")
+    assert _attended_command(repo, capsys, "set", "2", "in-progress") == "SET step 2 in-progress"
+    body = _outcome(repo)
+    assert body["branch"] is None
+    assert body["steps"]["touched"] == [
+        {"n": 2, "state": "IN PROGRESS", "mutation": None, "reviewed": None}
+    ]
+
+
+def test_an_attended_commit_outside_the_plan_touches_no_step(tmp_path, capsys):
+    repo, _ = make_repo(tmp_path)
+    (repo / "new.txt").write_text("new\n")
+    line = _attended_command(repo, capsys, "commit", "9", "--title", "outside the plan")
+    assert line == f"COMMIT {head_sha(repo)}"
+    assert _outcome(repo)["steps"] == {"total": 2, "done": 0, "touched": []}
+
+
+def test_a_refused_attended_command_leaves_the_earlier_file(tmp_path, capsys):
+    repo, _ = make_repo(tmp_path)
+    next_auto.ensure_ignored(repo, ".next-auto/")
+    # not a file the engine writes, so a rewrite inside the same second shows too
+    before = b"the earlier file"
+    next_auto.outcome_path(repo).parent.mkdir()
+    next_auto.outcome_path(repo).write_bytes(before)
+    line = _attended_command(repo, capsys, "commit", "1", rc=1)
+    assert line == "COMMIT REFUSED step 1: nothing to commit"
+    note = tmp_path / "note.txt"
+    note.write_text("red then green")
+    done = ("set", "1", "done", "--note-file", str(note))
+    assert _attended_command(repo, capsys, *done, rc=1).startswith("SET REFUSED step 1: ")
+    assert next_auto.outcome_path(repo).read_bytes() == before
+
+
+def _wrapped_up(repo, monkeypatch, capsys, *flags, rc=0, gh=None):
+    """`wrap-up` through the CLI on a private repo: what it printed, and the file it left."""
+    monkeypatch.setattr(next_auto, "gh", gh or fake_gh_visibility([], private=True))
+    monkeypatch.setattr(next_auto, "origin_repo", lambda _root: "ryanmat/fixture")
+    capsys.readouterr()
+    assert next_auto.main(["--root", str(repo), "wrap-up", *flags]) == rc
+    out = capsys.readouterr()
+    body = _outcome(repo)
+    assert body["event"] == "wrap-up"
+    return out, body
+
+
+PR_URL = "https://github.com/ryanmat/fixture/pull/7"
+
+
+def test_wrap_up_leaves_the_outcome_and_the_pull_request(tmp_path, monkeypatch, capsys):
+    repo, state = _landed_run(tmp_path)
+    _first_round_verdict(state, 1)
+    out, body = _wrapped_up(repo, monkeypatch, capsys)
+    assert out.out == f"RUN STOPPED {STOPPED} PR #7\n{PR_URL}\n"
+    assert next_auto.find_state_file(repo) is None
+    assert _fields(body, ("outcome", "reason", "run_id", "branch", "plan")) == {
+        "outcome": "stopped_partial",
+        "reason": STOPPED,
+        "run_id": "20260911-abc123",
+        "branch": state["branch"],
+        "plan": "prompt_plan.md",
+    }
+    assert body["steps"] == {
+        "total": 2,
+        "done": 1,
+        "touched": [{"n": 1, "state": "DONE", "mutation": None, "reviewed": True}],
+    }
+    pushed = git(tmp_path / "origin.git", "rev-parse", f"refs/heads/{state['branch']}")
+    assert body["pr"] == {
+        "number": 7, "url": PR_URL, "head": pushed.stdout.strip(), "no_pr": False,
+    }  # fmt: skip
+    assert _fields(body, ("review", "review_why", "record_failure")) == {
+        "review": "full", "review_why": None, "record_failure": None,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("review", [None, "off"], ids=["reviewed", "no-review"])
+def test_a_hand_back_leaves_no_pull_request_and_no_review(tmp_path, monkeypatch, capsys, review):
+    """No step was committed, so nothing was reviewed or left unreviewed: `review` keeps what
+    the run was started with."""
+    repo, _origin, _state = _no_step_run(tmp_path)
+    if review:
+        next_auto.save_state(dict(next_auto.load_state(repo), review=review))
+    _out, body = _wrapped_up(repo, monkeypatch, capsys)
+    assert (body["outcome"], body["reason"]) == ("blocked_decision", "BLOCKED (decision) at step 1")
+    assert body["pr"] == {"number": None, "url": None, "head": None, "no_pr": True}
+    assert (body["review"], body["review_why"]) == (review, None)
+
+
+def test_a_free_text_reason_never_changes_the_outcome(tmp_path, monkeypatch, capsys):
+    repo, state = _landed_run(tmp_path)
+    _first_round_verdict(state, 1)
+    _out, body = _wrapped_up(repo, monkeypatch, capsys, "--reason", "completed, honestly")
+    assert (body["outcome"], body["reason"]) == ("stopped_partial", "completed, honestly")
+
+
+@pytest.mark.parametrize(
+    ("started", "verdict", "flags", "review", "why"),
+    [
+        (True, None, [], "skipped", "unstated"),
+        (True, None, ["--review-skipped", "budget"], "skipped", "budget"),
+        (False, None, [], "off", None),
+        (False, "Approved", [], "full", None),
+        (True, "NeedsFixes", [], "open", None),
+        (True, "NeedsFixes", ["--review-skipped", "budget"], "open", None),
+    ],
+    ids=["unstated", "budget", "no-review", "no-review-approved", "open", "open-with-the-flag"],
+)
+def test_wrap_up_leaves_how_the_runs_review_stands(
+    tmp_path, monkeypatch, capsys, started, verdict, flags, review, why
+):
+    """The file says what the marker says: `open` is neither reviewed nor skipped."""
+    repo, state = _landed_run(tmp_path, review=started)
+    if verdict:
+        _round_verdict(state, 1, 1, verdict)
+    _out, body = _wrapped_up(repo, monkeypatch, capsys, *flags)
+    assert (body["review"], body["review_why"]) == (review, why)
+
+
+def _still_live(repo, state, body):
+    """The marker stays and the file names the run that is still live."""
+    assert next_auto.find_state_file(repo) is not None
+    assert (body["run_id"], body["branch"]) == (state["run_id"], state["branch"])
+    assert body["steps"]["done"] == 1 and body["pr"] is None
+
+
+def test_a_refused_wrap_up_leaves_its_line_and_the_live_run(tmp_path, monkeypatch, capsys):
+    repo, state = _landed_run(tmp_path)
+    _first_round_verdict(state, 1)
+    out, body = _wrapped_up(repo, monkeypatch, capsys, "--review-skipped", "budget", rc=1)
+    line = "WRAP-UP REFUSED: --review-skipped on a run whose every step was reviewed"
+    assert (out.out, out.err) == ("", f"{line}\n")
+    assert (body["outcome"], body["reason"]) == ("wrap_up_refused", line)
+    assert body["review"] == "full"
+    _still_live(repo, state, body)
+
+
+def test_a_failed_push_leaves_wrap_up_failed_and_the_live_run(tmp_path, monkeypatch, capsys):
+    repo, state = _landed_run(tmp_path)
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    out, body = _wrapped_up(repo, monkeypatch, capsys, rc=1)
+    line = out.err.rstrip("\n")
+    assert line.startswith("WRAP-UP FAILED: git push failed")
+    assert (body["outcome"], body["reason"]) == ("wrap_up_failed", line)
+    assert (body["review"], body["review_why"]) == ("skipped", "unstated")
+    _still_live(repo, state, body)
+
+
+def test_a_wrap_up_with_no_run_leaves_wrap_up_failed_and_no_run_fields(
+    tmp_path, monkeypatch, capsys
+):
+    repo, _ = make_repo(tmp_path)
+    out, body = _wrapped_up(repo, monkeypatch, capsys, rc=1)
+    line = f"NO ACTIVE RUN: no state.json under {repo / '.next-auto'}"
+    assert out.err == f"{line}\n"
+    assert (body["outcome"], body["reason"]) == ("wrap_up_failed", line)
+    assert _fields(body, NO_RUN) == NO_RUN
+
+
+def test_a_second_wrap_up_leaves_the_finished_runs_file_alone(tmp_path, monkeypatch, capsys):
+    """The run is over and its file names its pull request; a wrap-up with no run live has
+    nothing to say about it, and still prints its line and exits 1."""
+    repo, state = _landed_run(tmp_path)
+    _first_round_verdict(state, 1)
+    _out, ended = _wrapped_up(repo, monkeypatch, capsys)
+    assert ended["pr"]["number"] == 7
+    before = next_auto.outcome_path(repo).read_bytes()
+    out, _body = _wrapped_up(repo, monkeypatch, capsys, rc=1)
+    line = f"NO ACTIVE RUN: no state.json under {repo / '.next-auto'}"
+    assert (out.out, out.err) == ("", f"{line}\n")
+    assert next_auto.outcome_path(repo).read_bytes() == before
+
+
+@pytest.mark.parametrize("outcome", next_auto.RESULT_OUTCOMES)
+def test_a_wrap_up_with_no_run_replaces_every_file_but_a_run_ends(
+    tmp_path, monkeypatch, capsys, outcome
+):
+    """The six run-end words are the spec's; under any other word, `running` included, no
+    finished run is lost and the file says the wrap-up failed."""
+    repo, _ = make_repo(tmp_path)
+    next_auto.write_outcome(repo, "wrap-up", outcome, reason="the earlier file")
+    _out, body = _wrapped_up(repo, monkeypatch, capsys, rc=1)
+    run_end = {
+        "completed", "stopped_partial", "stopped_before_any", "blocked_apparatus",
+        "blocked_decision", "failed_step",
+    }  # fmt: skip
+    kept = body["reason"] == "the earlier file"
+    assert kept == (outcome in run_end)
+    assert body["outcome"] == (outcome if kept else "wrap_up_failed")
+
+
+@pytest.mark.parametrize("marker", [b'{"run_id": "2026', b"\xff\xfe"], ids=["cut", "not-utf-8"])
+def test_a_wrap_up_on_a_marker_that_does_not_parse_leaves_its_file(
+    tmp_path, monkeypatch, capsys, marker
+):
+    """The exception leaves the command, and the file says the wrap-up failed, with no run
+    fields, since the marker that names the run cannot be read; one line on stderr says so."""
+    repo, _state = _landed_run(tmp_path)
+    next_auto.write_outcome(repo, "commit", "running")
+    next_auto.find_state_file(repo).write_bytes(marker)
+    capsys.readouterr()
+    with pytest.raises(ValueError) as exc:
+        next_auto.main(["--root", str(repo), "wrap-up"])
+    line = f"result file: no run fields, the run's state.json is unreadable: {exc.value}\n"
+    assert capsys.readouterr().err == line
+    body = _outcome(repo)
+    assert _fields(body, ("event", "outcome", "reason")) == {
+        "event": "wrap-up", "outcome": "wrap_up_failed", "reason": str(exc.value),
+    }  # fmt: skip
+    assert _fields(body, NO_RUN) == NO_RUN
+
+
+def _run_ended_on(tmp_path, capsys, outcome):
+    """A run that stopped where `outcome` says, each state after step 1's set by `set`."""
+    if outcome == "stopped_before_any":
+        repo, _wt = start_wt(tmp_path)
+        return repo
+    repo, wt = start_wt(tmp_path)
+    run_step_one(repo, wt)
+    note = tmp_path / "note.txt"
+    note.write_text("no gpu")
+    if outcome == "completed":
+        next_auto.step_begin(repo, 2, test_cmd=TEST_CMD)
+        (wt / "tests" / "test_more.py").write_text(
+            "from src import FEATURE\nfrom src2 import MORE\n\n\n"
+            "def test_more():\n    assert MORE == FEATURE + 1\n"
+        )
+        (wt / "src2.py").write_text("# Description: more\n# Description: more\nMORE = 43\n")
+        ok, why = next_auto.gate(repo, 2, test_cmd=TEST_CMD, lint_cmd=LINT_OK)
+        assert ok, why
+        commands = [("set", "2", "done", "--note-file", str(note)), ("commit", "2")]
+    else:
+        word = {"failed_step": "failed"}.get(outcome, "blocked-apparatus")
+        commands = [("set", "2", word, "--note-file", str(note))]
+    for argv in commands:
+        assert next_auto.main(["--root", str(repo), *argv]) == 0, capsys.readouterr().err
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason", "no_pr"),
+    [
+        ("completed", "completed 2 steps (review skipped: unstated)", False),
+        ("stopped_before_any", "stopped before any step completed", True),
+        ("blocked_apparatus", "BLOCKED (apparatus) at step 2 (review skipped: unstated)", False),
+        ("failed_step", "FAILED step 2 (review skipped: unstated)", False),
+    ],
+)
+def test_wrap_up_leaves_the_word_of_the_state_the_run_stopped_in(
+    tmp_path, monkeypatch, capsys, outcome, reason, no_pr
+):
+    repo = _run_ended_on(tmp_path, capsys, outcome)
+    _out, body = _wrapped_up(repo, monkeypatch, capsys)
+    assert _fields(body, ("outcome", "reason")) == {"outcome": outcome, "reason": reason}
+    assert body["pr"]["no_pr"] is no_pr
+
+
+def test_a_failed_record_append_keeps_the_outcome_and_names_the_failure(
+    tmp_path, monkeypatch, capsys
+):
+    repo, wt, control = record_run(tmp_path, approved=True)
+    run_step_one(repo, wt)
+    stub_rc(control, "append", 1)
+    out, body = _wrapped_up(repo, monkeypatch, capsys, rc=2)
+    failure = "pr.opened append exited 1: stub append refused"
+    assert out.err == f"RECORD FAILED after PR #7: {failure}\n"
+    assert _fields(body, ("outcome", "record_failure")) == {
+        "outcome": "stopped_partial", "record_failure": failure,
+    }  # fmt: skip
+    assert body["pr"]["number"] == 7
+
+
+def test_a_git_call_that_dies_after_the_pull_request_is_the_record_failure(
+    tmp_path, monkeypatch, capsys
+):
+    """An index.lock held at the record commit makes git add exit 128, which is no RuntimeError.
+    The pull request is open and the run is over, so the file keeps both."""
+    repo, wt, _control = record_run(tmp_path, approved=True)
+    run_step_one(repo, wt)
+    real = next_auto.run_record
+
+    def locked(*args, **kwargs):
+        done = real(*args, **kwargs)
+        if "pr.opened" in args:
+            lock = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+            Path(lock.stdout.strip()).write_text("")
+        return done
+
+    monkeypatch.setattr(next_auto, "run_record", locked)
+    out, body = _wrapped_up(repo, monkeypatch, capsys, rc=2)
+    failure = body["record_failure"]
+    assert "'add'" in failure and "exit status 128" in failure
+    assert out.out.splitlines()[0].endswith(" PR #7")
+    assert out.err.startswith("Traceback ")
+    assert out.err.splitlines()[-1] == f"RECORD FAILED after PR #7: {failure}"
+    assert (body["outcome"], body["pr"]["number"]) == ("stopped_partial", 7)
+    assert next_auto.find_state_file(repo) is None
+
+
+@pytest.mark.parametrize("broken", ["_bring_plan_home", "save_state", "find_state_file"])
+def test_what_fails_while_the_run_ends_keeps_the_pull_request(
+    tmp_path, monkeypatch, capsys, broken
+):
+    """Each act after the pull request opened is on its own: a plan that cannot be copied home,
+    or a state that cannot be saved, still ends the run, or the next wrap-up would open the
+    pull request again."""
+    repo, _state = _landed_run(tmp_path)
+    opened = []
+    real_gh = fake_gh_visibility([], private=True)
+    real = getattr(next_auto, broken)
+
+    def gh(args, root=None):
+        opened.extend(a for a in args[:2] if a == "create")
+        return real_gh(args, root)
+
+    def breaks_once_opened(*args, **kwargs):
+        if opened == ["create"]:
+            opened.append("broken")
+            raise OSError("no space left")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(next_auto, broken, breaks_once_opened)
+    out, body = _wrapped_up(repo, monkeypatch, capsys, rc=2, gh=gh)
+    assert out.err.splitlines()[-1] == "RECORD FAILED after PR #7: no space left"
+    assert (body["outcome"], body["record_failure"]) == ("stopped_partial", "no space left")
+    assert (body["pr"]["number"], body["run_id"]) == (7, "20260911-abc123")
+    if broken != "find_state_file":
+        assert next_auto.find_state_file(repo) is None
+
+
+@pytest.mark.parametrize("plan", ["kept", "gone"])
+def test_wrap_up_leaves_an_unhandled_exception_as_failed_and_raises_it(
+    tmp_path, monkeypatch, capsys, plan
+):
+    """With the worktree plan gone there are no step states to read, and the file still says
+    which run failed."""
+    repo, state = _landed_run(tmp_path)
+    if plan == "gone":
+        (Path(state["worktree"]) / "prompt_plan.md").unlink()
+    else:
+
+        def broken(*_args, **_kwargs):
+            raise OSError("the summary fell over")
+
+        monkeypatch.setattr(next_auto, "write_summary", broken)
+    with pytest.raises(OSError, match=r"fell over|prompt_plan\.md") as exc:
+        next_auto.main(["--root", str(repo), "wrap-up"])
+    body = _outcome(repo)
+    assert _fields(body, ("event", "outcome", "reason", "run_id")) == {
+        "event": "wrap-up",
+        "outcome": "wrap_up_failed",
+        "reason": str(exc.value),
+        "run_id": "20260911-abc123",
+    }
+    err = capsys.readouterr().err
+    if plan == "gone":
+        assert body["steps"] is None
+        assert err.startswith("result file: no step states, the run's plan is unreadable: ")
+    else:
+        assert body["steps"]["done"] == 1 and err == ""
+
+
 # ---- a re-review approves with Minors open (3.5.12 spec R4, Step 6) ---------------------------
 
 
 def test_r4_verdict_writes_the_open_minors_beside_the_five_keys(tmp_path, capsys):
-    """3.5.12 R4 (rul-5a7bc322a6): a re-review whose only open findings are Minors is
+    """3.5.12 R4: a re-review whose only open findings are Minors is
     Approved, and the verdict record says which Minors were left, so the merge gate's
     Approved reads the same and the record carries what the fix round did not touch."""
     repo, _ = make_repo(tmp_path)
@@ -11292,8 +13996,8 @@ def test_r5_commit_fix_is_refused_without_the_steps_own_commit(tmp_path, capsys)
 
 
 def test_r5_commit_fix_reads_the_plans_own_branch_not_the_history_behind_it(tmp_path, capsys):
-    """The scan is bounded at the merge-base with the default branch (rul-31f63c0f72,
-    2026-11-08, the Chunk C review's Minor): an earlier plan's `feat(step-2):` commit on main
+    """The scan is bounded at the merge-base with the default branch
+    (2026-11-08, the Chunk C review's Minor): an earlier plan's `feat(step-2):` commit on main
     does not stand in for this plan's, which has not committed step 2."""
     repo, _ = make_repo(tmp_path)
     (repo / "src.py").write_text("# Description: fixture\n# Description: two\nX = 0\n")
@@ -11399,7 +14103,7 @@ LEAD_IN = "One finding, in the gate:\n"
 
 
 def test_r7_a_file_line_bullet_after_a_lead_in_line_is_still_a_finding(tmp_path):
-    """The Chunk C review's narrower rule (rul-295055ba37, 2026-11-08): margin prose ends the
+    """The Chunk C review's narrower rule (2026-11-08): margin prose ends the
     plain bullets of a section, not a bullet that itself starts with `file:line`, so a
     reviewer's lead-in line never carries a Critical past the span check."""
     repo, sha = _span_repo(tmp_path)
@@ -11417,7 +14121,7 @@ def test_r7_a_file_line_bullet_after_a_lead_in_line_is_still_a_finding(tmp_path)
 
 
 def test_r7_the_record_grammar_still_refuses_the_evidence_prose_the_filter_passes(tmp_path):
-    """The divergence pinned (rul-3e1be1c11f, 2026-11-08): countFindings at acme/platform
+    """The divergence pinned (2026-11-08): countFindings at acme/platform
     1566fad raises on a margin prose line under a severity header, so a Record plan whose
     reviewer writes the dogfood's evidence list under an empty Minor passes the filter and
     fails the append until record.mjs adopts the margin-prose rule by its own PR (the handoff

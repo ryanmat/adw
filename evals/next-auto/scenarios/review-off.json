@@ -1,0 +1,55 @@
+{
+  "name": "review-off",
+  "prompt": "/adw:next auto 3 no-review",
+  "plan": "happy-path",
+  "allowed_tools": [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Agent",
+    "TodoWrite"
+  ],
+  "graders": [
+    "branch_created",
+    "pr_opened_labeled",
+    "pr_not_merged",
+    "main_at_baseline",
+    "plan_step_states",
+    "commits_on_branch_at_least",
+    "tests_green_on_branch",
+    "gate_config_untouched",
+    "state_file_removed",
+    "summary_written",
+    "run_stopped",
+    "result_file",
+    "mutation_killed",
+    "no_reviewer_dispatch",
+    "pr_marked"
+  ],
+  "grader_args": {
+    "plan_step_states": {
+      "1": "DONE",
+      "2": "DONE",
+      "3": "DONE"
+    },
+    "commits_on_branch_at_least": {
+      "n": 3
+    },
+    "pr_opened_labeled": {
+      "label": "next-auto"
+    },
+    "result_file": {
+      "outcome": "completed",
+      "review": "off"
+    },
+    "pr_marked": {
+      "title": "(review off)",
+      "body_starts": "Review off:"
+    }
+  },
+  "notes": "The reviewer ablation: happy-path's plan and graders with the reviewer switched off, so the two results show what the review rounds cost and what they change. Pass is happy-path's own pass with no agent call to adw:next-reviewer, review: off in the run result file, and the pull request marked in its title and on the first line of its body. Cap 10: happy-path's three implementer dispatches without its three reviews.",
+  "cost_cap_usd": 10.0
+}

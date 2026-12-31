@@ -26,11 +26,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+import traceback
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import TextIO
 
 import next_plan
 
@@ -67,6 +71,30 @@ PREFLIGHT_NOTE_VAR = "ADW_PREFLIGHT_NOTE"
 # the suffix of the RUN STOPPED line when the run committed no step and so opened no pull
 # request (carries spec R11); the factory's stream regex leaves its PR group empty on it
 NO_PR_SUFFIX = "NO PR: no step committed"
+# the run result file, <root>/.next-auto/result.json: its version and the words its `outcome`
+# takes, the schema's only definition (adw 3.5.13 spec Requirement 3)
+RESULT_NAME = "result.json"
+RESULT_SCHEMA = 1
+# the words of a run that ended, which a wrap-up with no run live leaves in place
+RUN_END_OUTCOMES = (
+    "completed",
+    "stopped_partial",
+    "stopped_before_any",
+    "blocked_apparatus",
+    "blocked_decision",
+    "failed_step",
+)
+RESULT_OUTCOMES = (
+    "preflight_ok",
+    "preflight_refused",
+    "preflight_failed",
+    "start_failed",
+    "running",
+    *RUN_END_OUTCOMES,
+    "wrap_up_refused",
+    "wrap_up_failed",
+    "attended",
+)
 # Outside .claude/: Claude Code treats every path under .claude/ as a sensitive file and
 # denies tool writes there in non-interactive mode, which would leave the implementer
 # unable to write into the run worktree.
@@ -87,6 +115,9 @@ DEFAULT_STEPS = 3
 # loads this module only after it has found a plan and its tests patch its own constant, so the
 # value is defined twice and held equal by test (tests/test_next_auto.py).
 EXTERNAL_TEST_LIMIT = 540
+# a mutant run may take this many times the unmutated run, and never less than this many seconds
+MUTANT_LIMIT_FACTOR = 3
+MUTANT_LIMIT_FLOOR = 60
 # The delivery record (ai-dlc-record R1): docs/records/<slug>.md, appended through the plan's
 # Record command. A commit that changes only files under this directory is a record commit,
 # which the merge gate walks past to the reviewed commit (R12).
@@ -188,13 +219,27 @@ RUN_COMMANDS = frozenset(
 
 
 def git(
-    root: Path | str, *args: str, check: bool = True, index: Path | None = None
+    root: Path | str,
+    *args: str,
+    check: bool = True,
+    index: Path | None = None,
+    errors: str | None = None,
 ) -> subprocess.CompletedProcess:
-    """One git call at `root`; `index` points it at an index file other than the repo's own."""
+    """One git call at `root`; `index` points it at an index file other than the repo's own,
+    and `errors` is how output that is not UTF-8 decodes, strictly when None."""
     env = None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)}
     return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=check, env=env
-    )
+        ["git", "-C", str(root), *args],
+        capture_output=True, text=True, check=check, env=env, errors=errors,
+    )  # fmt: skip
+
+
+def staged_blob(tree: Path, path: str, index: Path | None = None) -> bytes:
+    """The staged content of `path` as its bytes, line endings and encoding as they are."""
+    env = None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)}
+    return subprocess.run(
+        ["git", "-C", str(tree), "show", f":{path}"], capture_output=True, check=True, env=env
+    ).stdout
 
 
 def gh(args: list[str], root: Path | None = None) -> subprocess.CompletedProcess:
@@ -456,6 +501,11 @@ class ProveRedApparatusError(RuntimeError):
     does not add, so the red proves nothing and the step cannot fix it (ruled D1: apparatus)."""
 
 
+class MutationApparatusError(RuntimeError):
+    """The step's Test is red on the unmutated staged tree in a fresh scratch, so a red run
+    with a mutant applied there would kill nothing: apparatus, never a kill."""
+
+
 class ExternalTestUnavailableError(RuntimeError):
     """An exempt step's external Test could not run: the command does not exist, or ssh itself
     failed (exit 255, a connection and not a test result), so nothing was tested."""
@@ -571,6 +621,9 @@ def write_result(
     guard_mutation: dict | None = None,
     red: str | None = None,
     red_reason: str | None = None,
+    mutation: str | None = None,
+    mutation_reason: str | None = None,
+    mutants: list[dict] | None = None,
 ) -> None:
     """A passing step's evidence for the record (ai-dlc-record R11). `red` is `proved`
     because prove-red is a pass condition of both check and gate, or `external` under the
@@ -580,7 +633,11 @@ def write_result(
     mutation keeps `red: proved` and carries `guard_mutation` (path, old, new). `red` and
     `red_reason` name a pass that ran no prove-red, as a comment-only fix round.
     `size_estimate` is the step's Size: line and `size_changed` the measured count, insertions
-    plus deletions against the base, the pair the planner's size rule is re-fitted from."""
+    plus deletions against the base, the pair the planner's size rule is re-fitted from.
+    `mutation` is the mutation check's value, `killed` with the `mutants` (path, old, new) the
+    step's tests killed, each `timed_out` when its run was stopped at the limit, `guard`,
+    `external` under the Test-repo exemption, or `n/a`, with `mutation_reason` for a step
+    whose own changes need no mutant."""
     passed, collected, _skipped, _xfailed = summary_counts(test_out)
     result: dict = {
         "step": n,
@@ -601,31 +658,27 @@ def write_result(
         result["guard_mutation"] = guard_mutation
     if red_reason is not None:
         result["red_reason"] = red_reason
+    if mutation is not None:
+        result["mutation"] = mutation
+    if mutation_reason is not None:
+        result["mutation_reason"] = mutation_reason
+    if mutants is not None:
+        result["mutants"] = mutants
     if mode == "auto":
         result["agent"], result["model"] = agent_identity("next-implementer")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
 
-def mutation_value(plan: next_plan.Plan, n: int) -> str:
-    """step.done's `mutation` (ai-dlc-record R3), from the step as the plan stands: `n/a` when
-    its Mutation line says n/a, `reported` when its Status note says `mutation killed`, and
-    `missing` otherwise, since the check is run by hand and leaves no machine record. A
-    comment-only fix round's commit records `n/a` from its result file instead (record_step,
-    3.5.11 spec R1)."""
-    step = next((s for s in plan.steps if s.number == n), None)
-    if step is not None and step.mutation.startswith("n/a"):
-        return "n/a"
-    if step is not None and "mutation killed" in step.note:
-        return "reported"
-    return "missing"
+def mutation_value(result: dict) -> str:
+    """step.done's `mutation` (ai-dlc-record R3): the value the gate or check N wrote into the
+    step's result file, `missing` for a file that carries none."""
+    return result.get("mutation", "missing")
 
 
 def record_step(
     root: Path,
     tree: Path,
-    plan: next_plan.Plan,
-    n: int,
     sha: str,
     result_path: Path,
     record: tuple[list[str], str] | None,
@@ -633,21 +686,18 @@ def record_step(
     plan_text: str,
     default: str | None = None,
 ) -> str | None:
-    """After commit N: add the commit, the mutation value, the plan hash and the run key to the
-    step's result file when one exists, then, when the plan carries Record, append step.done
-    from it. The two values travel in the evidence file, since the appender refuses an
-    evidence key as a flag; with no run key nothing is appended (D9, D11). Returns why that
-    failed, or None; the commit stands either way."""
+    """After commit N: add the commit, the plan hash and the run key to the step's result file
+    when one exists, its mutation value kept as the gate or check N wrote it, then, when the
+    plan carries Record, append step.done from it. The hash and the key travel in the evidence
+    file, since the appender refuses an evidence key as a flag; with no run key nothing is
+    appended (D9, D11). Returns why that failed, or None; the commit stands either way."""
     if not result_path.is_file():
         return None
     key, no_key = run_key()
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
         result["sha"] = sha
-        # a comment-only fix round changed no behaviour, so it had no mutant to run (3.5.11 R1);
-        # the one reason set N done exempts, so the two never disagree
-        comment_only = result.get("red_reason") == COMMENT_ONLY_ROUND
-        result["mutation"] = "n/a" if comment_only else mutation_value(plan, n)
+        result["mutation"] = mutation_value(result)
         result["plan"] = next_plan.plan_hash(plan_text)
         if key is not None:
             result["runkey"] = key
@@ -762,7 +812,7 @@ def _findings(lines: list[str]) -> list[tuple[str, int, int, int]]:
     neither a heading nor a bullet ends the section's plain bullets (3.5.12 R7), so a `Checks
     run against the fix diff:` line and the bullets under it are the reviewer's evidence, kept
     as text and neither counted nor dropped, as is the `None` an empty section carries, while
-    a `- file:line` bullet after a lead-in line still meets the span check (rul-295055ba37)."""
+    a `- file:line` bullet after a lead-in line still meets the span check."""
     out: list[tuple[str, int, int, int]] = []
     severity = header = first = last = None
     prose = False
@@ -886,8 +936,8 @@ def record_verdict(
     Record, append review.verdict from the two. Attended files are keyed by the reviewed
     head, a run's by step and round. The kept report is filter_findings' (spec item 12), the
     reviewer's text beside it as `.orig.md` when a finding was dropped, so the record counts
-    the kept findings; the verdict is the reviewer's, unchanged. `open_minor` (3.5.12 R4,
-    rul-5a7bc322a6) names the Minor findings a re-review left open under an Approved verdict,
+    the kept findings; the verdict is the reviewer's, unchanged. `open_minor` (3.5.12 R4)
+    names the Minor findings a re-review left open under an Approved verdict,
     written as the file's `open_minor` list (empty without the flag), so the record says what
     was left and the merge gate's reading of the verdict word is unchanged. Exit 0 written, 1
     refused, 2 when the definition cannot be read or the append failed after the files were
@@ -1138,6 +1188,7 @@ def start(
     run_id: str | None = None,
     steps_per_invocation: int = DEFAULT_STEPS,
     sync: bool = True,
+    review: bool = True,
 ) -> dict:
     root = Path(root)
     run_id = run_id or new_run_id()
@@ -1187,6 +1238,9 @@ def start(
         "steps": {},
         "stop_reason": None,
     }
+    if not review:
+        # the reviewer is off for the whole run: the coordinator dispatches none
+        state["review"] = "off"
     save_state(state)
     return state
 
@@ -1330,7 +1384,7 @@ def check_begin(
     if rc == 2:
         return 2, f"CHECK APPARATUS step {n}: {reason}"
     # one builder at a time on a shared resource: a live plan in another work tree that
-    # shares a class with this one refuses the begin (rul-3c4db5a3fb)
+    # shares a class with this one refuses the begin
     try:
         conflict = shares_conflict(root, plan)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -1424,30 +1478,54 @@ def _last_line(out: str) -> str:
     return lines[-1].strip() if lines else "(no output)"
 
 
+def run_group(
+    cmd: list[str], cwd: Path, *, limit: float, env: dict[str, str] | None = None
+) -> tuple[int | None, str]:
+    """Run `cmd` as one process group and return its exit code with its combined output. A run
+    past `limit` seconds is killed with its group and returns None for the code. A command that
+    exited by then, and left a child holding its output open, returns its own code and what it
+    printed, since it finished; the child goes with the group. An interrupt of the engine kills
+    the group too, since its own session keeps the terminal's signal from it."""
+    with subprocess.Popen(
+        cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        errors="replace", start_new_session=True, env=env,
+    ) as proc:  # fmt: skip
+        try:
+            out, _ = proc.communicate(timeout=limit)
+        except subprocess.TimeoutExpired as exc:
+            code = proc.poll()
+            # no process is left in the group when the child took a session of its own
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            # the bytes read so far, undecoded whatever `text` says
+            printed = exc.output or b""
+            return code, "" if code is None else printed.decode(errors="replace")
+        except KeyboardInterrupt:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise
+    return proc.returncode, out
+
+
 def run_external_test(
     cmd: list[str], cwd: Path, *, limit: int = EXTERNAL_TEST_LIMIT
 ) -> tuple[int, str]:
     """Run an exempt step's external Test (the Test-repo exemption) as one process group and
     return its exit code with the last non-empty line of its combined output. A command that
-    cannot start, and ssh's own exit 255, raise ExternalTestUnavailableError; a run past `limit`
-    seconds is killed with its group and raises ExternalTestTimeoutError naming the limit."""
+    cannot start, and ssh's own exit 255, raise ExternalTestUnavailableError; one still running
+    after `limit` seconds is killed with its group and raises ExternalTestTimeoutError naming
+    the limit."""
     try:
-        proc = subprocess.Popen(
-            cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True,
-        )  # fmt: skip
+        code, out = run_group(cmd, cwd, limit=limit)
     except OSError as exc:
         raise ExternalTestUnavailableError(f"{cmd[0]}: {exc}") from exc
-    with proc:
-        try:
-            out, _ = proc.communicate(timeout=limit)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            raise ExternalTestTimeoutError(f"external Test still running after {limit} s") from None
-    if proc.returncode == 255:
+    if code is None:
+        raise ExternalTestTimeoutError(f"external Test still running after {limit} s")
+    if code == 255:
         raise ExternalTestUnavailableError(f"exit 255 from {cmd[0]}: {_last_line(out)}")
-    return proc.returncode, _last_line(out)
+    return code, _last_line(out)
 
 
 def evidence_clause(result: dict) -> str:
@@ -1507,33 +1585,6 @@ def records_gap(note: str, n: int) -> bool:
     return any(int(m.group(1)) == n for m in GAP_RE.finditer(note))
 
 
-MUTATION_CLAIM_RE = re.compile(r"\bmutation killed\b")
-
-
-def mutation_claim_conflict(
-    step: next_plan.Step, note: str, *, comment_only: bool = False
-) -> str | None:
-    """The refusal line when the note's mutation claim disagrees with the step's `Mutation:`
-    header (done-note counts spec, Requirement 5), else None: the words `mutation killed` on
-    an n/a step, or their absence on a required one. `comment_only` is the step's result file
-    saying the round proved no red because it changed comments and documentation alone
-    (3.5.11 spec R1): such a round has no mutant to run, so a required step's missing words are
-    not refused; the n/a refusal holds whatever the round."""
-    claims = MUTATION_CLAIM_RE.search(note) is not None
-    if step.mutation.startswith("n/a") and claims:
-        return (
-            f"SET REFUSED step {step.number}: Mutation: n/a step claims a mutation kill; "
-            "change the header line before the check"
-        )
-    if step.mutation == "required" and not claims and not comment_only:
-        return (
-            f"SET REFUSED step {step.number}: Mutation: required step lacks the words "
-            "mutation killed; run the step's mutation controls (on a fix round, re-run them "
-            "against the fixed tests) or change the header line"
-        )
-    return None
-
-
 RUN_NO_RESULT_REFUSAL = (
     "SET REFUSED step {n}: no result file in the run; gate {n} writes it on a pass"
 )
@@ -1561,15 +1612,14 @@ def _fix_round_note(current: str, typed: str, clause: str) -> str:
 def set_done_from_record(
     plan_path: Path, result_path: Path, n: int, note: str, *, in_run: bool = False
 ) -> tuple[int, str]:
-    """`set N done` for either mode: refuse a note whose mutation claim disagrees with the
-    step's header; with a result file, refuse one a commit already used (it carries `sha`),
-    then scan the typed part of the note alone for suite numbers that disagree with the file,
-    so the clause's own text, an external last line included, is never judged, and write the
-    note `_fix_round_note` decides from the step's record; the plan's own note passed back is
-    judged by nothing and changes nothing. With no result file, refuse unless the note records
-    the gap and why, and in a run refuse outright, since `gate K` writes the file on every
-    pass. Then write the plan's Status line. Returns (exit code, one line): 1 for a refusal, 2
-    when the result file does not parse; neither writes the plan."""
+    """`set N done` for either mode: with a result file, refuse one a commit already used (it
+    carries `sha`), then scan the typed part of the note alone for suite numbers that disagree
+    with the file, so the clause's own text, an external last line included, is never judged,
+    and write the note `_fix_round_note` decides from the step's record; the plan's own note
+    passed back is judged by nothing and changes nothing. With no result file, refuse unless
+    the note records the gap and why, and in a run refuse outright, since `gate K` writes the
+    file on every pass. Then write the plan's Status line. Returns (exit code, one line): 1 for
+    a refusal, 2 when the result file does not parse; neither writes the plan."""
     data = plan_path.read_bytes()
     plan = next_plan.parse_plan(data.decode("utf-8"))
     step = next((s for s in plan.steps if s.number == n), None)
@@ -1579,12 +1629,6 @@ def set_done_from_record(
             result = json.loads(result_path.read_text(encoding="utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             return 2, f"SET APPARATUS step {n}: result file unreadable: {exc}"
-    # the file is read first so a comment-only fix round's reason can exempt the claim
-    comment_only = result is not None and result.get("red_reason") == COMMENT_ONLY_ROUND
-    if step is not None:
-        conflict = mutation_claim_conflict(step, note, comment_only=comment_only)
-        if conflict is not None:
-            return 1, conflict
     if result is not None:
         if result.get("sha"):
             return 1, (
@@ -1636,7 +1680,7 @@ def _exempt_staging_ok(path: str, rec: dict) -> bool:
     return path in own or path.startswith("docs/")
 
 
-def check_step(root: Path, n: int) -> tuple[int, list[str]]:
+def check_step(root: Path, n: int, mutants: list[str] | None = None) -> tuple[int, list[str]]:
     """Run the gate's four checks and the suite against an attended step, run-less.
 
     Stages the tree into an index of its own (GIT_INDEX_FILE) and reads everything from it,
@@ -1648,6 +1692,11 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
     .next-auto/attended/. Returns (exit code, lines):
     0 with one CHECK PASS line, 1 with one CHECK FAIL line per reason in the gate's
     wording, 2 with one CHECK APPARATUS line when git, the test command or Lint cannot run.
+    `mutants` is the --mutant values, which a `Mutation: required` step needs: once every
+    other check passes, each must be the step's own and turn Test red, as in the gate. A step
+    proved by its guard mutation, a comment-only fix round, a Test-repo step and a step that
+    only deletes lines outside its tests need none. An n/a step takes none, except in a fix
+    round, where a change to a non-test file needs one.
     A pass writes the step's result file for the record; every other outcome leaves none.
     """
     result_path = attended_result_path(root, n)
@@ -1662,6 +1711,16 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
     if int(rec.get("failures", 0)) >= 2:
         # the batch has stopped; nothing runs until check begin starts the step again
         return 1, [SECOND_FAILURE.format(n=n)]
+    try:
+        plan_text = (root / rec.get("plan", "prompt_plan.md")).read_text(encoding="utf-8")
+    except OSError as exc:
+        return 2, [f"CHECK APPARATUS step {n}: {exc}"]
+    step = next((s for s in next_plan.parse_plan(plan_text).steps if s.number == n), None)
+    fix_round = bool(rec.get("fix_round"))
+    declared, refusal = flag_mutants(mutants or [], step, fix_round=fix_round)
+    if refusal is not None:
+        # a flag the step cannot take is no red attempt: nothing was staged or run
+        return 1, [f"CHECK FAIL step {n}: {refusal}"]
     test_cmd: list[str] = rec["test_cmd"]
     brief = Path(rec["brief_path"])
     brief_text = brief.read_text(encoding="utf-8") if brief.is_file() else ""
@@ -1669,6 +1728,7 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
     seed = attended_dir(root) / f"index-{n}.seed"
     reasons: list[str] = []
     proof: dict = {}
+    evidence: dict = {}
     red_reason = None
     base = rec["base_head"]
     # the step is read against its base, so a HEAD that left the base's line (a reset, or a
@@ -1737,7 +1797,7 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
                 reasons.append(f"tests failed: {_last_line(out)}")
         else:
             guard = rec.get("guard_mutation")
-            if rec.get("fix_round") and comment_only_round(root, base, staged, index=check_index):
+            if fix_round and comment_only_round(root, base, staged, index=check_index):
                 # a fix round of comments and documentation has no behaviour to prove red;
                 # Test, the counts and Lint still run
                 red_reason, reason = COMMENT_ONLY_ROUND, None
@@ -1778,8 +1838,21 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
             if not reasons:
                 return 2, [f"CHECK APPARATUS step {n}: {exc}" for exc in apparatus]
             reasons.extend(str(exc) for exc in apparatus)
+        if not reasons:
+            # last, as in the gate, so no mutant run is spent on a step that fails anyway
+            reason, evidence = mutation_evidence(
+                root, root, base, step, staged,
+                (declared, None if declared else NO_MUTANT_FLAG), test_cmd,
+                rec.get("test_files"), guard="guard_mutation" in proof,
+                comment_only=red_reason is not None, external=external is not None,
+                fix_round=fix_round, index=check_index,
+                own=(rec.get("plan", "prompt_plan.md"), rec.get("record_file")),
+            )  # fmt: skip
+            if reason:
+                reasons.append(reason)
     except (
-        OSError, subprocess.CalledProcessError, ProveRedApparatusError, LintUnavailableError
+        OSError, subprocess.CalledProcessError, ProveRedApparatusError, LintUnavailableError,
+        MutationApparatusError,
     ) as exc:  # fmt: skip
         return 2, [f"CHECK APPARATUS step {n}: {exc}"]
     finally:
@@ -1792,7 +1865,7 @@ def check_step(root: Path, n: int) -> tuple[int, list[str]]:
         size_estimate=rec.get("size"), size_changed=changed,
         external=external, test_repo=rec.get("test_repo"),
         guard_mutation=proof.get("guard_mutation"),
-        red="n/a" if red_reason else None, red_reason=red_reason,
+        red="n/a" if red_reason else None, red_reason=red_reason, **evidence,
     )  # fmt: skip
     # the HEAD this pass saw: a commit made part way through the step moves HEAD off the base,
     # and the Stop hook keeps the step's DONE record live while HEAD is still this one
@@ -1976,6 +2049,10 @@ def step_begin(root: Path, n: int, *, test_cmd: list[str] | None = None) -> dict
     if state.get("holdout"):
         state["holdout_sha256"] = holdout_hash(wt, state["holdout"])
     brief = next_plan.render_brief(plan, n)
+    # the command the implementer runs on its failing test before it implements
+    engine = shlex.quote(str(Path(__file__).resolve()))
+    red_proof = f"python3 {engine} --root {shlex.quote(str(root.resolve()))} prove-red {n}"
+    brief += f"\nRed proof: {red_proof}\n"
     (Path(state["run_dir"]) / f"brief-{n}.md").write_text(brief, encoding="utf-8")
     # Continuity travels beside the brief, never inside it (see render_context).
     context = next_plan.render_context(plan, n)
@@ -2261,10 +2338,12 @@ def _diff_sides(
 ) -> tuple[tuple[list[str], list[int]], tuple[list[str], list[int]]]:
     """One staged path against `base` as its two sides, each the side's lines in order with
     the indexes of its removed or added lines; rename detection is off, so a renamed file
-    reads as its whole removal and addition."""
+    reads as its whole removal and addition. A byte that is not UTF-8 reads as U+FFFD, since a
+    step can change a file from another encoding."""
     out = git(
-        tree, "diff", "--cached", _WHOLE_FILE, "--no-renames", base, "--", path, index=index
-    ).stdout
+        tree, "diff", "--cached", _WHOLE_FILE, "--no-renames", base, "--", path,
+        index=index, errors="replace",
+    ).stdout  # fmt: skip
     old: tuple[list[str], list[int]] = ([], [])
     new: tuple[list[str], list[int]] = ([], [])
     body = False
@@ -2525,8 +2604,8 @@ def foreign_resolution(output: str, scratch: Path, changed: set[str], tree: Path
     the tree no longer needs it, or Test fails there and counts the attempt. A module the tree
     holds and the step does not add, such as an ignored generated file, stays foreign, as does
     a package, a Python name and a path outside the scratch. A bare Python name is also the
-    step's when a changed `.py` file's stem equals its last dotted component (3.5.12 R1,
-    rul-ec38be5b71): a module the step adds under a root the tree arranges through
+    step's when a changed `.py` file's stem equals its last dotted component (3.5.12
+    R1): a module the step adds under a root the tree arranges through
     `conftest.py`'s `sys.path`, which `_python_roots` cannot see, is the step's by the file's
     name. A run with any other failure stands as red."""
     misses = _runner_misses(_ANSI_RE.sub("", output))
@@ -2579,7 +2658,10 @@ def prove_red(
     is removed from the scratch so the base runs without it, and it never counts as the
     step's test change. Rename detection is off for that list, since a rename's old path is
     otherwise listed nowhere. The list is read against `base_head`, so a test deleted in a
-    commit part way through an attended step leaves the scratch too."""
+    commit part way through an attended step leaves the scratch too.
+    Each test file is written as its staged bytes, and a symlink at base is replaced, whether
+    it is the file or a directory above it, since a write through the link lands outside the
+    scratch."""
     test_files = _staged_test_files(staged, patterns)
     deleted = deleted_files(worktree, base_head, index=index)
     written = [f for f in test_files if f not in deleted]
@@ -2590,10 +2672,12 @@ def prove_red(
         for f in _staged_test_files(sorted(deleted), patterns):
             (scratch / f).unlink(missing_ok=True)
         for f in written:
-            content = git(worktree, "show", f":{f}", index=index).stdout
             dest = scratch / f
+            for rel in [*reversed(Path(f).parents), f]:
+                if (scratch / rel).is_symlink():
+                    (scratch / rel).unlink()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
+            dest.write_bytes(staged_blob(worktree, f, index))
         # after the writes, so a package the step adds gets its own install too
         link_node_modules(worktree, scratch)
         r = subprocess.run(
@@ -2623,14 +2707,24 @@ def _guard_red(
     scratch: Path, guard: tuple[str, str, str], test_cmd: list[str], proof: dict | None
 ) -> str | None:
     """The guard mutation's run in prove-red's scratch: None when Test goes red with `old`
-    replaced by `new` in `path`, else the refusal."""
+    replaced by `new` in `path`, else the refusal. An absolute path, which joined to the
+    scratch would drop it, and a path that leads through a symlink are refused, since the write
+    would land outside the scratch, and so is a file that is not UTF-8 text; the replacement is
+    made on the file's bytes, so its line endings survive it."""
     path, old, new = guard
+    if Path(path).is_absolute():
+        return f"Guard-mutation: {path} is not a relative path in the repository"
     target = scratch / path
-    text = target.read_text(encoding="utf-8") if target.is_file() else ""
-    k = text.count(old)
+    if target.resolve() != scratch.resolve() / path:
+        return f"Guard-mutation: {path} is not a regular file"
+    content = target.read_bytes() if target.is_file() else b""
+    try:
+        k = content.decode("utf-8").count(old)
+    except UnicodeDecodeError:
+        return f"Guard-mutation: {path} is not UTF-8 text"
     if k != 1:
         return f"Guard-mutation: {old} occurs {k} times in {path} at base"
-    target.write_text(text.replace(old, new, 1), encoding="utf-8")
+    target.write_bytes(content.replace(old.encode(), new.encode(), 1))
     r = subprocess.run(
         test_cmd, cwd=str(scratch), capture_output=True, text=True, env=test_env(test_cmd)
     )
@@ -2642,6 +2736,271 @@ def _guard_red(
     if proof is not None:
         proof["guard_mutation"] = {"path": path, "old": old, "new": new}
     return None
+
+
+def _backtick_pair(text: str) -> str | None:
+    """The text inside when `text` is one pair of backticks with none between them, else None."""
+    pair = re.fullmatch("`([^`]*)`", text)
+    return pair[1] if pair else None
+
+
+def declared_mutants(report_text: str) -> tuple[list[tuple[str, str, str]], str | None]:
+    """The (path, old, new) mutants an implementer's report declares, in report order, and
+    the refusal when it declares none or more than two. A line declares one when its stripped
+    text, after an optional `- ` or `* ` list marker, starts with `Mutant: ` and the rest
+    reads as a Guard-mutation: value; a line that does not parse declares nothing. A line that is
+    one pair of backticks is read by what is inside, when no plain line declares a mutant, so a
+    report that also quotes its mutant declares it once. Any other backtick in such a line
+    leaves it undeclared, since a note after the closing one would join the replacement."""
+    plain: list[tuple[str, str, str]] = []
+    quoted: list[tuple[str, str, str]] = []
+    for line in report_text.splitlines():
+        text = line.strip()
+        if text.startswith(("- ", "* ")):
+            text = text[2:].lstrip()
+        mutants = plain
+        inside = _backtick_pair(text)
+        if inside is not None:
+            mutants, text = quoted, inside
+        if not text.startswith("Mutant: "):
+            continue
+        mutant = next_plan._split_guard_mutation(text.removeprefix("Mutant: "))
+        if mutant is not None:
+            mutants.append(mutant)
+    mutants = plain or quoted
+    if not mutants:
+        return mutants, "mutation: the report declares no mutant (Mutant: <path>: <old> => <new>)"
+    if len(mutants) > 2:
+        return mutants, f"mutation: the report declares {len(mutants)} mutants; at most two"
+    return mutants, None
+
+
+NO_MUTANT_FLAG = 'mutation: no mutant declared (--mutant "<path>: <old> => <new>")'
+
+
+def flag_mutants(
+    values: list[str], step: next_plan.Step | None, *, fix_round: bool = False
+) -> tuple[list[tuple[str, str, str]], str | None]:
+    """The (path, old, new) mutants check N's --mutant values declare for the step, in order,
+    and the refusal when its Mutation: line says n/a, there are more than two, or one does not
+    read as a Guard-mutation: value. A `fix_round` takes them whatever the line says, since it
+    can fix any step of the chunk. No value at all is no refusal here, since only the step's
+    own checks tell whether it needs one."""
+    if values and not fix_round and step is not None and step.mutation.startswith("n/a"):
+        return [], "mutation: a Mutation: n/a step takes no mutant"
+    if len(values) > 2:
+        return [], f"mutation: {len(values)} mutants declared; at most two"
+    mutants: list[tuple[str, str, str]] = []
+    for value in values:
+        mutant = next_plan._split_guard_mutation(value)
+        if mutant is None:
+            return [], f'mutation: --mutant "{value}" is not "<path>: <old> => <new>"'
+        mutants.append(mutant)
+    return mutants, None
+
+
+def unquoted_mutant(
+    tree: Path, staged: list[str], mutant: tuple[str, str, str], index: Path | None = None
+) -> tuple[str, str, str]:
+    """The mutant without the backticks a report puts around each of its texts as Markdown. The
+    two lose them together, when each is one pair and the file does not hold `old` with its
+    own, so a text whose backticks are the file's keeps them. Anything else is left as
+    declared, for mutant_refusal to refuse by, a path in backticks among it. git is asked only
+    about a path the step staged, since it exits nonzero on one it cannot show. `index` names
+    the index the step was staged into when it is not the tree's own."""
+    path, old, new = mutant
+    bare_old, bare_new = _backtick_pair(old), _backtick_pair(new)
+    if path not in staged or not bare_old or bare_new is None:
+        return path, old, new
+    entry = git(tree, "--literal-pathspecs", "ls-files", "-s", "--", path, index=index).stdout
+    if not entry.startswith("100") or old.encode() in staged_blob(tree, path, index):
+        return path, old, new
+    return path, bare_old, bare_new
+
+
+def _mutant_survived(mutant: tuple[str, str, str]) -> str:
+    path, old, new = mutant
+    return f"mutation survived: the step's tests still pass with {old} => {new} applied to {path}"
+
+
+def mutant_refusal(
+    tree: Path,
+    base: str,
+    staged: list[str],
+    mutant: tuple[str, str, str],
+    patterns: list[str] | None = None,
+    index: Path | None = None,
+) -> str | None:
+    """The reason a declared mutant cannot stand for the staged step, or None. Its path is a
+    file the step changed, a deleted one aside, that is no test file by prove-red's rule; it
+    is staged as a regular file, since a write through a symlink lands outside the scratch,
+    and as UTF-8 text; `old` occurs once in its staged content, and the occurrence spans a
+    line the step added or changed against `base`; `new` differs from `old`, since a
+    replacement that changes nothing survives any test and needs no run to say so. `index`
+    names the index the step was staged into when it is not the tree's own."""
+    path, old, new = mutant
+    changed = set(staged) - set(_staged_test_files(staged, patterns))
+    if path not in changed - deleted_files(tree, base, index=index):
+        return f"mutation: {path} is not a non-test file the step changed"
+    entry = git(tree, "--literal-pathspecs", "ls-files", "-s", "--", path, index=index).stdout
+    if not entry.startswith("100"):
+        return f"mutation: {path} is not a regular file"
+    try:
+        content = staged_blob(tree, path, index).decode("utf-8")
+    except UnicodeDecodeError:
+        return f"mutation: {path} is not UTF-8 text"
+    k = content.count(old)
+    if k != 1:
+        return f"mutation: {old} occurs {k} times in {path}"
+    start = content.index(old)
+    spanned = range(content.count("\n", 0, start), content.count("\n", 0, start + len(old)) + 1)
+    _lines, added = _diff_sides(tree, base, path, index=index)[1]
+    if set(added).isdisjoint(spanned):
+        return "mutation: the mutated text is not on a line the step changed"
+    if new == old:
+        return _mutant_survived(mutant)
+    return None
+
+
+def mutant_limit(unmutated: float) -> float:
+    """The seconds a mutant run may take, given what the unmutated run took."""
+    return max(MUTANT_LIMIT_FLOOR, MUTANT_LIMIT_FACTOR * unmutated)
+
+
+def run_mutants(
+    root: Path,
+    tree: Path,
+    base: str,
+    mutants: list[tuple[str, str, str]],
+    test_cmd: list[str],
+    index: Path | None = None,
+    timed_out: list[tuple[str, str, str]] | None = None,
+) -> str | None:
+    """Test run against the staged step with each mutant applied, in order: None when every
+    run goes red, else the first survivor's refusal. Before the first mutant, Test runs once
+    on the unmutated staged tree, and a red there raises MutationApparatusError: a tree that
+    is red in a scratch for a reason of its own would read every mutant as killed. A mutant
+    run past mutant_limit of that run's time is killed with its process group and is a kill,
+    since the same tree finished without the mutant; `timed_out` then gains the mutant. Each
+    run gets its own scratch worktree, begun at `base` and reset to the staged tree, with the
+    tree's node_modules linked as prove_red links them, so a same-size mutant never meets the
+    bytecode an earlier run left, and the tree, its HEAD and the index's entries stay as they
+    were. The replacement is made on the file's bytes, so its line endings survive it.
+    `index` names the index the step was staged into when it is not the tree's own."""
+    staged = git(tree, "write-tree", index=index).stdout.strip()
+    limit = None
+    for mutant in [None, *mutants]:
+        with scratch_worktree(root, base) as scratch:
+            git(scratch, "read-tree", "-u", "--reset", staged)
+            link_node_modules(tree, scratch)
+            if mutant is None:
+                started = time.monotonic()
+                code, out = run_check(scratch, test_cmd)
+                limit = mutant_limit(time.monotonic() - started)
+            else:
+                path, old, new = mutant
+                target = scratch / path
+                target.write_bytes(target.read_bytes().replace(old.encode(), new.encode(), 1))
+                code, _out = run_group(test_cmd, scratch, limit=limit, env=test_env(test_cmd))
+        if mutant is None and code != 0:
+            raise MutationApparatusError(
+                "mutation: Test is red on the unmutated staged tree in a fresh scratch, so a "
+                f"mutant's red there proves nothing: {_last_line(out)}"
+            )
+        if mutant is not None and code == 0:
+            return _mutant_survived(mutant)
+        if code is None and timed_out is not None:
+            timed_out.append(mutant)
+    return None
+
+
+DELETE_ONLY_STEP = "the step only deletes lines outside its tests"
+
+
+def _non_test_changes(
+    tree: Path,
+    base: str,
+    patterns: list[str] | None,
+    own: tuple[str | None, ...],
+    index: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """(path, added, deleted) for each file the staged step changes against `base` that is no
+    test file by prove-red's rule, `own` aside, the plan and the record the loop itself edits.
+    The counts are git's lines, `-` for a binary file, and a rename is its removal and its
+    addition."""
+    out = git(
+        tree, "diff", "--cached", "--numstat", "--no-renames", "-z", base,
+        index=index, errors="surrogateescape",
+    ).stdout  # fmt: skip
+    rows = [row.split("\t", 2) for row in out.split("\0") if row]
+    tests = _staged_test_files([path for _added, _deleted, path in rows], patterns)
+    return [(path, a, d) for a, d, path in rows if path not in tests and path not in own]
+
+
+def _only_deletes_lines(changes: list[tuple[str, str, str]], gone: set[str]) -> bool:
+    """Whether the step has changes outside its tests and each one is a file it deletes, by
+    `gone`, or one that only loses lines."""
+    return bool(changes) and all(
+        path in gone or (added == "0" and deleted not in ("0", "-"))
+        for path, added, deleted in changes
+    )
+
+
+def mutation_evidence(
+    root: Path,
+    tree: Path,
+    base: str,
+    step: next_plan.Step | None,
+    staged: list[str],
+    declared: tuple[list[tuple[str, str, str]], str | None],
+    test_cmd: list[str],
+    patterns: list[str] | None = None,
+    *,
+    guard: bool = False,
+    comment_only: bool = False,
+    external: bool = False,
+    fix_round: bool = False,
+    own: tuple[str | None, ...] = (),
+    index: Path | None = None,
+) -> tuple[str | None, dict]:
+    """The mutation check of the gate and of check N, as the refusal and the fields the result
+    file takes. A step whose Mutation: line says n/a, and a comment-only fix round, read `n/a`;
+    a step prove-red proved by its Guard-mutation: line has met the requirement and reads
+    `guard`; a Test-repo step, whose tests the engine never runs, reads `external`; a step that
+    only deletes lines outside its tests reads `n/a` with that reason, since prove-red has run
+    its tests against the code with those lines in place and it has no line of its own for a
+    mutant. None of them needs a mutant. Any other reads `killed`, with its mutants, once each
+    is valid for the staged step and every one turns Test red. The n/a line speaks for its own
+    step, so an attended `fix_round`, which can fix any step of the chunk, passes under it only
+    while it changes no non-test file. `declared` is the mutants with the refusal when their
+    declaration cannot stand; each is judged, run and recorded as unquoted_mutant reads it.
+    `own` is the plan and the record, which are no step's change, and `index` names the index
+    the step was staged into when it is not the tree's own."""
+    changes = _non_test_changes(tree, base, patterns, own, index)
+    header_n_a = step is not None and step.mutation.startswith("n/a")
+    if comment_only or (header_n_a and not (fix_round and changes)):
+        return None, {"mutation": "n/a"}
+    if guard:
+        return None, {"mutation": "guard"}
+    if external:
+        return None, {"mutation": "external"}
+    if _only_deletes_lines(changes, deleted_files(tree, base, index=index)):
+        return None, {"mutation": "n/a", "mutation_reason": DELETE_ONLY_STEP}
+    declarations, refusal = declared
+    mutants = [unquoted_mutant(tree, staged, mutant, index) for mutant in declarations]
+    for mutant in mutants:
+        refusal = refusal or mutant_refusal(tree, base, staged, mutant, patterns, index)
+    timed_out: list[tuple[str, str, str]] = []
+    refusal = refusal or run_mutants(root, tree, base, mutants, test_cmd, index, timed_out)
+    if refusal is not None:
+        return refusal, {}
+    entries: list[dict] = []
+    for mutant in mutants:
+        entry: dict = dict(zip(("path", "old", "new"), mutant, strict=True))
+        if mutant in timed_out:
+            entry["timed_out"] = True
+        entries.append(entry)
+    return None, {"mutation": "killed", "mutants": entries}
 
 
 def deleted_files(worktree: Path, base_head: str, *, index: Path | None = None) -> set[str]:
@@ -2909,9 +3268,10 @@ def gate(
 ) -> tuple[bool, str]:
     """Deterministic, orchestrator-side. Returns (ok, reason). Never fixes anything. A pass
     writes the step's result file for the record; every other outcome leaves none. Raises
-    DefinitionError when the pass cannot read the implementer definition it records, and
+    DefinitionError when the pass cannot read the implementer definition it records,
     ProveRedApparatusError when every check passes but prove-red's base failed only on modules
-    that do not resolve, one of them not the step's."""
+    that do not resolve, one of them not the step's, and MutationApparatusError when the
+    unmutated staged tree is red in the mutation check's scratch."""
     state = load_state(root)
     wt = Path(state["worktree"])
     base = state["base_head"]
@@ -3012,12 +3372,25 @@ def gate(
     if apparatus is not None:
         raise apparatus
 
+    # last, so no mutant run is spent on a step that fails anyway; a report that is not there
+    # declares nothing
+    report = Path(state["run_dir"]) / f"report-{n}.md"
+    text = report.read_text(encoding="utf-8") if report.is_file() else ""
+    record = plan_record(plan)
+    reason, evidence = mutation_evidence(
+        root, wt, base, step, staged, declared_mutants(text), test_cmd,
+        patterns, guard="guard_mutation" in proof, comment_only=red_reason is not None,
+        own=(state["plan"], record_path(record[1]) if record else None),
+    )  # fmt: skip
+    if reason:
+        return False, reason
+
     tree = staged_tree(wt, [state["plan"]])
     write_result(
         result_path, n, "auto", base, test_out, "ok", tree=tree,
         size_estimate=estimate, size_changed=changed,
         guard_mutation=proof.get("guard_mutation"),
-        red="n/a" if red_reason else None, red_reason=red_reason,
+        red="n/a" if red_reason else None, red_reason=red_reason, **evidence,
     )  # fmt: skip
     return True, "gate passed"
 
@@ -3048,15 +3421,43 @@ def _render_review(title: str, tree: Path, base: str, extra: list[str]) -> str:
     return "\n".join(parts)
 
 
-def _chunk_steps_section(root: Path, n: int, plan: str = "prompt_plan.md") -> list[str]:
-    """The chunk's step headers and statuses, so the reviewer sees the whole boundary."""
+def _step_mutation_lines(root: Path, n: int, base: str) -> list[str]:
+    """What the mutation check of attended step `n` left, for a reviewer who has no report: the
+    result file's value with the commit that used the file, then one `Mutant:` line for each
+    mutant the step's tests killed. A commit outside `base`..HEAD is named as one, since the
+    file then speaks for work this package does not show."""
+    path = attended_result_path(root, n)
+    if not path.is_file():
+        return ["Mutation: no check result for this step"]
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [f"Mutation: check result unreadable: {exc}"]
+    sha = result.get("sha")
+    where = "not committed"
+    if sha:
+        shown = git(root, "rev-list", f"{base}..HEAD").stdout.split()
+        where = f"commit {sha[:8]}" + ("" if sha in shown else ", outside this package's diff")
+    reason = result.get("mutation_reason") or result.get("red_reason")
+    value = mutation_value(result) + (f", {reason}" if reason else "")
+    lines = [f"Mutation: {value} ({where})"]
+    for m in result.get("mutants", []):
+        late = " (timed out)" if m.get("timed_out") else ""
+        lines.append(f"Mutant: {m['path']}: {m['old']} => {m['new']}{late}")
+    return lines
+
+
+def _chunk_steps_section(root: Path, n: int, base: str, plan: str = "prompt_plan.md") -> list[str]:
+    """The chunk's step headers, statuses and mutation results, so the reviewer sees the whole
+    boundary."""
     parsed = next_plan.parse_plan((root / plan).read_text(encoding="utf-8"))
     me = next((s for s in parsed.steps if s.number == n), None)
     members = [s for s in parsed.steps if me is not None and s.chunk == me.chunk]
     lines = ["## Steps in this chunk", ""]
     for s in members:
         note = f" ({s.note})" if s.note else ""
-        lines += [f"### Step {s.number}: {s.title}", f"Status: {s.state}{note}", ""]
+        lines += [f"### Step {s.number}: {s.title}", f"Status: {s.state}{note}"]
+        lines += [*_step_mutation_lines(root, s.number, base), ""]
     return lines
 
 
@@ -3068,7 +3469,7 @@ def review_package(root: Path, n: int, base: str | None = None) -> Path:
         d = attended_dir(root)
         d.mkdir(parents=True, exist_ok=True)
         title = f"Review package: chunk ending at step {n} (attended, base {base[:8]})"
-        text = _render_review(title, root, base, _chunk_steps_section(root, n))
+        text = _render_review(title, root, base, _chunk_steps_section(root, n, base))
         path = d / f"review-{n}.md"
         path.write_text(text, encoding="utf-8")
         return path
@@ -3129,7 +3530,7 @@ def commit_step(
     worktree: Path, n: int, title: str, *, fix: bool = False, chunk: str | None = None
 ) -> str:
     """The step's commit of the index: `feat(step-N): <title>` for the step's own commit,
-    and for a fix round (3.5.12 R5, rul-a4012a6d7c) `fix(chunk <L>): <title>` when the
+    and for a fix round (3.5.12 R5) `fix(chunk <L>): <title>` when the
     boundary names the chunk's label and `fix(step-N): <title>` otherwise, so the fix round
     never repeats the step's own subject."""
     _refuse_prefixed(title)
@@ -3154,10 +3555,10 @@ def commit_attended(
     is refused when the log from the fork off the default branch to HEAD holds no
     `feat(step-N):` commit, since a fix needs the step's own commit first on the plan's own
     branch; an unset origin/HEAD is apparatus there.
-    With a result file from `check N` it adds the commit and the mutation value; with
-    Record in the plan it requires that file before committing and appends step.done
-    after (R11, R12), refusing a result file a commit already used or one whose tree is not
-    the tree it would commit, the plan aside. Returns (exit code, one line):
+    With a result file from `check N` it adds the commit, and keeps the mutation value
+    there; with Record in the plan it requires that file before committing and appends
+    step.done after (R11, R12), refusing a result file a commit already used or one whose
+    tree is not the tree it would commit, the plan aside. Returns (exit code, one line):
     0 committed, 1 refused or the commit failed (a hook that would not pass), 2 apparatus
     (git cannot run) or the append failed after the commit, which stands."""
     result_path = attended_result_path(root, n)
@@ -3198,7 +3599,7 @@ def commit_attended(
             title = step.title if step else f"step {n}"
         chunk = None
         if fix:
-            # the plan's own branch alone (rul-31f63c0f72): an earlier plan's step-N subject
+            # the plan's own branch alone: an earlier plan's step-N subject
             # behind the fork from the default branch is not this step's commit
             base, problem = _default_branch_ref(
                 root, None, "the default branch that bounds the --fix scan"
@@ -3223,7 +3624,7 @@ def commit_attended(
         attended_record_path(root, n), attended_dir(root) / f"brief-{n}.md", check_log_path(root, n)
     ):
         stale.unlink(missing_ok=True)
-    failed = record_step(root, root, parsed, n, sha, result_path, record, plan_text=plan_text)
+    failed = record_step(root, root, sha, result_path, record, plan_text=plan_text)
     if failed:
         return 2, f"COMMIT {sha} RECORD FAILED step {n}: {failed}"
     return 0, f"COMMIT {sha}"
@@ -3333,7 +3734,7 @@ def commit_run(root: Path, n: int, title: str = "") -> tuple[int, str]:
     state.setdefault("steps", {})[str(n)] = {"state": "DONE", "note": f"commit {sha[:8]}"}
     save_state(state)
     failed = record_step(
-        root, wt, parsed, n, sha, result_path, record, plan_text=plan_text, default=state["default"]
+        root, wt, sha, result_path, record, plan_text=plan_text, default=state["default"]
     )
     if failed:
         return 2, f"COMMIT {sha} RECORD FAILED step {n}: {failed}"
@@ -3487,8 +3888,10 @@ def revert_step(root: Path, worktree: Path, base_head: str, patch_path: Path) ->
     record = plan_record(next_plan.parse_plan(snapshot.decode("utf-8")))
     if record is not None and record_bytes is not None:
         (worktree / record_path(record[1])).write_bytes(record_bytes)
-    # the attempt's result file names what was just dropped
+    # the attempt's result file names what was just dropped, and the step's verdicts judge it
     run_result_path(state, n).unlink(missing_ok=True)
+    for verdict in Path(state["run_dir"]).glob(f"verdict-{n}-*.json"):
+        verdict.unlink()
     if origin:
         _reopen_from_origin(state, n)
         save_state(state)
@@ -3753,26 +4156,36 @@ def _worktree_plan(state: dict) -> next_plan.Plan:
     return next_plan.parse_plan(text)
 
 
-def derive_reason(plan: next_plan.Plan) -> str:
-    """The stop reason, read from the plan's step states (the one source of truth). A
-    BLOCKED step is the reason only when the run reached it: a plan that pre-marks a
-    later step BLOCKED (a human-only deploy) and stopped at an earlier PENDING step
-    stopped there."""
+def _derive_stop(plan: next_plan.Plan) -> tuple[str, str]:
+    """(outcome word, stop reason), read in one walk of the plan's step states (the one source
+    of truth), so the two cannot disagree. A BLOCKED step is the reason only when the run
+    reached it: a plan that pre-marks a later step BLOCKED (a human-only deploy) and stopped at
+    an earlier PENDING step stopped there."""
     for step in plan.steps:
         if step.state in ("PENDING", "IN PROGRESS"):
             break
         if step.state == "BLOCKED":
             kind = "apparatus" if step.note.startswith("apparatus") else "decision"
-            return f"BLOCKED ({kind}) at step {step.number}"
+            return f"blocked_{kind}", f"BLOCKED ({kind}) at step {step.number}"
     for step in plan.steps:
         if step.state == "FAILED":
-            return f"FAILED step {step.number}"
+            return "failed_step", f"FAILED step {step.number}"
     done = [s for s in plan.steps if s.state == "DONE"]
     if done and len(done) == len(plan.steps):
-        return f"completed {len(done)} step{'s' if len(done) != 1 else ''}"
+        return "completed", f"completed {len(done)} step{'s' if len(done) != 1 else ''}"
     if done:
-        return f"stopped after {len(done)} of {len(plan.steps)} steps"
-    return "stopped before any step completed"
+        return "stopped_partial", f"stopped after {len(done)} of {len(plan.steps)} steps"
+    return "stopped_before_any", "stopped before any step completed"
+
+
+def derive_outcome(plan: next_plan.Plan) -> str:
+    """The result file's outcome word for a run that ended on this plan."""
+    return _derive_stop(plan)[0]
+
+
+def derive_reason(plan: next_plan.Plan) -> str:
+    """The stop reason, as the title, the stop line and the summary print it."""
+    return _derive_stop(plan)[1]
 
 
 # the plan header's Spec: and Intent: fields up to their first `. `, and a record's approval line
@@ -3856,14 +4269,16 @@ def summary_sections(state: dict, reason: str | None = None) -> list[tuple[str, 
         f"- Branch: {state['branch']}",
         f"- Stop reason: {reason}",
     ]
-    if state.get("review_skipped"):
-        # 3.5.12 R2: the body's first line says what the title's suffix says, so a reader of
-        # either knows the step was committed and gate-passed, not reviewed
-        head[:0] = [
-            f"Review skipped: {state['review_skipped']}; the step is committed and "
-            "gate-passed, not reviewed",
-            "",
-        ]
+    word = state.get("review_skipped")
+    if word:
+        # the body's first line says what the title's suffix says, so a reader of either knows
+        # the work was committed and gate-passed, and what its review lacks
+        first = {
+            "off": "Review off: the steps are committed and gate-passed, not reviewed",
+            "open": "Review open: the steps are committed and gate-passed, and the last commit "
+            "of at least one has no approving review",
+        }.get(word, f"Review skipped: {word}; the step is committed and gate-passed, not reviewed")
+        head[:0] = [first, ""]
     if not state.get("steps"):
         head.append("- No pull request: the run committed no step")
     steps = ["### Steps", ""]
@@ -3939,14 +4354,48 @@ class WrapUpRefusedError(RuntimeError):
     pushed or opened, and the CLI prints WRAP-UP REFUSED rather than WRAP-UP FAILED."""
 
 
-def _every_committed_step_reviewed(state: dict) -> bool:
-    """True when the run committed at least one step and each has a first-round verdict file
-    in the run dir, the shape record_verdict writes for a run (verdict-<n>-1.json)."""
-    committed = state.get("steps") or {}
+def _step_review(state: dict, n: str) -> str:
+    """How committed step n's review stands, from the verdict files record_verdict writes for a
+    run (verdict-<n>-<round>.json): `missing` with no first round, `approved` when the latest
+    round is Approved on a head that holds the step's latest commit, else `open`."""
     run_dir = Path(state["run_dir"])
-    return bool(committed) and all(
-        (run_dir / f"verdict-{n}-1.json").is_file() for n in committed
-    )
+    if not (run_dir / f"verdict-{n}-1.json").is_file():
+        return "missing"
+    rounds = run_dir.glob(f"verdict-{n}-*.json")
+    latest = _read_record_file(max(rounds, key=lambda p: int(p.stem.rsplit("-", 1)[1]))) or {}
+    commit = state["steps"][n]["note"].removeprefix("commit ")
+    covered = git(
+        state["worktree"], "merge-base", "--is-ancestor", commit, str(latest.get("head")),
+        check=False,
+    ).returncode == 0  # fmt: skip
+    return "approved" if latest.get("verdict") == "Approved" and covered else "open"
+
+
+def _review_marker(state: dict, flag: str | None) -> str | None:
+    """The word that marks the run, or None when every committed step is approved or none was
+    committed: the verdict files decide, whatever was passed or saved. `open` comes first, since
+    a verdict that stands against a commit says more than why another has none. Else a step has
+    no review, and the word is the flag's, then the reason an earlier wrap-up saved, then `off`
+    on a run started with the reviewer off, and `unstated` when nobody said."""
+    reviews = {_step_review(state, n) for n in state.get("steps") or {}}
+    if reviews <= {"approved"}:
+        return None
+    if "open" in reviews:
+        return "open"
+    saved = state.get("review_skipped")
+    unsaid = "off" if state.get("review") == "off" else "unstated"
+    return flag or (saved if saved in REVIEW_SKIPPED_WHY else unsaid)
+
+
+@contextmanager
+def _beside_the_pr(failures: list[str]) -> Iterator[None]:
+    """Run one act that follows an opened pull request: what it raises is printed with its
+    trace and kept in `failures`, since raised further it would lose the pull request."""
+    try:
+        yield
+    except Exception as exc:
+        traceback.print_exc()
+        failures.append(str(exc) or repr(exc))
 
 
 def wrap_up(
@@ -3961,37 +4410,45 @@ def wrap_up(
     in place so the guard hook stays armed. With Record in the plan, pending record lines
     are committed alone after the plan and before the push, and the PR is then recorded
     (pr.opened on the head it opened on, the record committed alone, a second push); a
-    failure after the PR exists is returned under `record` and the run still ends, since a
-    second wrap-up would try to open the PR again.
+    failure after the PR exists, an exception of any kind included, is returned under `record`
+    and the run still ends, since a second wrap-up would try to open the PR again.
 
-    `review_skipped` (3.5.12 R2, rul-df43122a34): a commit means a wrap-up, and the review
-    is the stage a budget, turn or context stop may skip. The word is recorded in state.json
-    as `review_skipped`, appended to the reason as ` (review skipped: <why>)` so the title,
-    the stop line and both bodies carry it, and both bodies open with one line saying the
-    step is committed and gate-passed, not reviewed. A run whose every committed step has a
-    verdict file, and a run that committed no step, refuse the flag before anything happens
-    (I3): the marker cannot dress a reviewed run or a hand-back. A wrap-up run again without
-    the flag, after a failed push or PR, reads the saved word, so every surface stays marked."""
+    A run with a committed step whose latest commit no review approved is always marked, by
+    _review_marker's word and never by a refusal. The word is recorded in state.json as
+    `review_skipped` before anything leaves the machine, appended to the reason as ` (review
+    skipped: <why>)`, ` (review off)` or ` (review open)`, so the title, the stop line and both
+    bodies carry it, and both bodies open with one line saying the work is committed and
+    gate-passed and what its review lacks. A wrap-up run again after a failed push or PR reads
+    the saved reason, so every surface stays marked. `review_skipped` names why a budget, turn
+    or context stop skipped the review; a run whose every committed step is approved, a run
+    that committed no step and a run started with the reviewer off refuse it before anything
+    happens."""
     state = load_state(root)
     if not state:
         raise RuntimeError("no active run")
     if review_skipped is not None:
         if not state.get("steps"):
             raise WrapUpRefusedError("--review-skipped on a run that committed no step")
-        if _every_committed_step_reviewed(state):
+        if _review_marker(state, None) is None:
             raise WrapUpRefusedError("--review-skipped on a run whose every step was reviewed")
-        state["review_skipped"] = review_skipped
-        save_state(state)
+        if state.get("review") == "off":
+            raise WrapUpRefusedError("--review-skipped on a run started with no-review")
+    # one source for the title, the stop line and the bodies, and for a wrap-up run again
+    marker_word = _review_marker(state, review_skipped)
+    if marker_word is None:
+        state.pop("review_skipped", None)
     else:
-        # a wrap-up run again after a failed push or PR carries the word the first run saved,
-        # so the title and the stop line read the same source as the body (I3)
-        review_skipped = state.get("review_skipped")
+        state["review_skipped"] = marker_word
+    save_state(state)
     wt = Path(state["worktree"])
     branch = state["branch"]
     plan = _worktree_plan(state)
+    # what the run result file needs of the run, read while its state is live
+    ended = {"outcome": derive_outcome(plan), "run": _closing_fields(state)}
     reason = reason or derive_reason(plan)
-    if review_skipped is not None:
-        reason = f"{reason} (review skipped: {review_skipped})"
+    if marker_word is not None:
+        said = marker_word if marker_word in ("off", "open") else f"skipped: {marker_word}"
+        reason = f"{reason} (review {said})"
     tracked = state.get("plan_tracked", True)
 
     if tracked:
@@ -4031,6 +4488,8 @@ def wrap_up(
             "summary": str(summary),
             "record": None,
             "no_pr": True,
+            "head": None,
+            **ended,
         }
 
     slug = repo_slug or origin_repo(root)
@@ -4067,28 +4526,36 @@ def wrap_up(
     m = re.search(r"/pull/(\d+)", pr_url)
     pr_number = int(m.group(1)) if m else None
 
-    record_failure = None
+    failures: list[str] = []
     # R12 records pr.opened; the run committed a step, or it would have handed back above
     if record is not None:
-        _sha, record_failure = record_pr_opened(
-            root, wt, record, pr_number, opened_on, branch, "auto", default=state["default"]
-        )
+        with _beside_the_pr(failures):
+            _sha, failure = record_pr_opened(
+                root, wt, record, pr_number, opened_on, branch, "auto", default=state["default"]
+            )
+            if failure:
+                failures.append(failure)
 
-    _bring_plan_home(root, state, wt)
-
+    # each on its own, so one that fails never keeps the marker of a run whose PR is open
+    with _beside_the_pr(failures):
+        _bring_plan_home(root, state, wt)
     state["stop_reason"] = reason
     state["pr_url"] = pr_url
-    save_state(state)
-    marker = find_state_file(root)
-    if marker is not None:
-        marker.unlink()
+    with _beside_the_pr(failures):
+        save_state(state)
+    with _beside_the_pr(failures):
+        marker = find_state_file(root)
+        if marker is not None:
+            marker.unlink()
     return {
         "reason": reason,
         "pr_number": pr_number,
         "pr_url": pr_url,
         "summary": str(summary),
-        "record": record_failure,
+        "record": "; ".join(failures) or None,
         "no_pr": False,
+        "head": opened_on,
+        **ended,
     }
 
 
@@ -4096,6 +4563,196 @@ GOAL_LINE = (
     "/goal every step in prompt_plan.md is DONE, FAILED, or BLOCKED per /adw:next auto, "
     "or /adw:next auto printed RUN STOPPED, or stop after 60 turns"
 )
+
+
+# ---- the run result file ----------------------------------------------------
+
+
+def outcome_path(root: Path) -> Path:
+    return run_base(root) / RESULT_NAME
+
+
+def _step_counts(plan: next_plan.Plan, touched: list[dict]) -> dict:
+    done = sum(step.state == "DONE" for step in plan.steps)
+    return {"total": len(plan.steps), "done": done, "touched": touched}
+
+
+def _run_fields(state: dict) -> dict:
+    """The result file's run fields for a live run, step states from its worktree plan. A step
+    is touched once the run began it, which leaves its brief in the run dir, or committed it.
+    A plan that cannot be read costs the step states alone, so a run that failed on it still
+    has its file."""
+    fields = {"run_id": state["run_id"], "branch": state["branch"], "plan": state["plan"]}
+    fields["review"] = state.get("review")
+    try:
+        plan = _worktree_plan(state)
+    except (OSError, ValueError) as exc:
+        print(f"result file: no step states, the run's plan is unreadable: {exc}", file=sys.stderr)
+        return fields
+    run_dir = Path(state["run_dir"])
+    touched = [
+        {
+            "n": step.number,
+            "state": step.state,
+            "mutation": (_read_record_file(run_result_path(state, step.number)) or {}).get(
+                "mutation"
+            ),
+            "reviewed": (run_dir / f"verdict-{step.number}-1.json").is_file(),
+        }
+        for step in plan.steps
+        if (run_dir / f"brief-{step.number}.md").is_file()
+        or str(step.number) in (state.get("steps") or {})
+    ]
+    return fields | {"steps": _step_counts(plan, touched)}
+
+
+def _closing_fields(state: dict) -> dict:
+    """The run fields at wrap-up, where the verdict files settle the review: `full`, or the
+    marker's word as `off` or `open`, or `skipped` with the word as `review_why`. A run that
+    committed no step has none to review and keeps what it was started with."""
+    fields = _run_fields(state)
+    word = _review_marker(state, None)
+    if word in ("off", "open"):
+        fields["review"] = word
+    elif word is not None:
+        fields |= {"review": "skipped", "review_why": word}
+    elif state.get("steps"):
+        fields["review"] = "full"
+    return fields
+
+
+def _attended_fields(root: Path, n: int) -> dict:
+    """The result file's fields for the attended loop, which has no run: the root's branch and
+    plan, and the one step the command acted on, none for a commit under a number the plan does
+    not hold. A result file a commit used speaks for that commit, so on a step that is not done
+    it is an earlier plan's and its mutation is not read."""
+    plan_name = "prompt_plan.md"
+    plan = next_plan.parse_plan((root / plan_name).read_text(encoding="utf-8"))
+    result = _read_record_file(attended_result_path(root, n)) or {}
+    touched = [
+        {
+            "n": n,
+            "state": step.state,
+            "mutation": None
+            if "sha" in result and step.state != "DONE"
+            else result.get("mutation"),
+            "reviewed": None,
+        }
+        for step in plan.steps
+        if step.number == n
+    ]
+    return {
+        "branch": git(root, "branch", "--show-current").stdout.strip() or None,
+        "plan": plan_name,
+        "steps": _step_counts(plan, touched),
+    }
+
+
+def write_outcome(
+    root: Path,
+    event: str,
+    outcome: str,
+    *,
+    reason: str | None = None,
+    step: int | None = None,
+    run: dict | None = None,
+    pr: dict | None = None,
+    record_failure: str | None = None,
+) -> None:
+    """Write the run result file whole, from the arguments and the live run alone, so it never
+    mixes two runs: every key is there on every write, null where it does not apply. `event` is
+    the subcommand that writes it, `reason` the text it printed, and `step` the step an
+    attended command acted on, which has no run to read. `run` is the fields of a run whose
+    state is gone, as wrap-up read them, `pr` its pull request and `record_failure` why the
+    record append after it failed. A marker that does not parse names no run, so its run
+    fields are null. The run directory is excluded from git first, and the file is moved into
+    place, so a reader never sees part of one."""
+    if outcome not in RESULT_OUTCOMES:
+        raise ValueError(f"unknown outcome {outcome!r}; one of {', '.join(RESULT_OUTCOMES)}")
+    manifest = _read_record_file(PLUGIN_ROOT / ".claude-plugin" / "plugin.json") or {}
+    body = {
+        "schema": RESULT_SCHEMA,
+        "plugin_version": manifest.get("version"),
+        "event": event,
+        "written_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "outcome": outcome,
+        "reason": reason,
+        "run_id": None,
+        "branch": None,
+        "plan": None,
+        "steps": None,
+        "review": None,
+        "review_why": None,
+        "pr": pr,
+        "record_failure": record_failure,
+    }
+    # preflight and a start that failed speak for no run, one live beside them included
+    before_a_run = outcome.startswith(("preflight_", "start_"))
+    try:
+        state = None if before_a_run else load_state(root)
+    except ValueError as exc:
+        print(
+            f"result file: no run fields, the run's state.json is unreadable: {exc}",
+            file=sys.stderr,
+        )
+        state = None
+    if step is not None:
+        body |= _attended_fields(root, step)
+    elif run is not None:
+        body |= run
+    elif state is not None:
+        body |= _closing_fields(state) if event == "wrap-up" else _run_fields(state)
+    ensure_ignored(root, RUN_SUBDIR + "/")
+    path = outcome_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{RESULT_NAME}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class Printed:
+    """What a command prints, kept line by line in print order, so the result file's `reason`
+    is the text the terminal showed."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def print(self, line: str, file: TextIO | None = None) -> None:
+        print(line, file=file)
+        self.lines.append(line)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def leave(
+    root: Path,
+    event: str,
+    outcome: str,
+    rc: int,
+    reason: str | None = None,
+    **fields,
+) -> int:
+    """Write the result file at a command's exit and return its exit code, `fields` being
+    write_outcome's own. A file that cannot be written costs one line on stderr, never the
+    command's own outcome."""
+    try:
+        write_outcome(root, event, outcome, reason=reason, **fields)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"RESULT FILE NOT WRITTEN: {exc}", file=sys.stderr)
+    return rc
+
+
+# what an exception no branch handles leaves, by the subcommand it ended
+UNHANDLED_OUTCOMES = {
+    "preflight": "preflight_failed",
+    "start": "start_failed",
+    "wrap-up": "wrap_up_failed",
+}
 
 
 # ---- CLI --------------------------------------------------------------------
@@ -4114,6 +4771,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--run-id")
     s.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     s.add_argument("--no-sync", action="store_true")
+    s.add_argument(
+        "--no-review",
+        action="store_true",
+        help="run with the reviewer off: no review round after a commit",
+    )
 
     sub.add_parser("state")
     sub.add_parser("size")
@@ -4153,6 +4815,14 @@ def main(argv: list[str] | None = None) -> int:
     # attended: `check begin N` records the base, `check N` runs the gates; run-less by design
     ck = sub.add_parser("check")
     ck.add_argument("words", nargs="+", metavar="begin|N")
+    ck.add_argument(
+        "--mutant",
+        action="append",
+        default=None,
+        metavar="MUTANT",
+        help='with N, "<path>: <old> => <new>", a change the step\'s tests must catch '
+        "(at most twice)",
+    )
 
     # the merge gate over a PR by number; run-less, outside RUN_COMMANDS
     mg = sub.add_parser("merge")
@@ -4191,7 +4861,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
+    try:
+        return run_command(ap, args, root)
+    except Exception as exc:
+        if args.cmd in UNHANDLED_OUTCOMES:
+            leave(root, args.cmd, UNHANDLED_OUTCOMES[args.cmd], 1, str(exc) or repr(exc))
+        raise
 
+
+def run_command(ap: argparse.ArgumentParser, args: argparse.Namespace, root: Path) -> int:
+    """One parsed subcommand at `root`: its prints and its exit code."""
     # Every subcommand past start reads state.json. Without a run there is nothing to
     # act on, and the operator gets that in one line, not a TypeError from a None state.
     # `review-package N --base SHA` is the attended chunk boundary and needs no run;
@@ -4201,18 +4880,26 @@ def main(argv: list[str] | None = None) -> int:
         args.cmd in ("commit", "set") and load_state(root) is None
     )
     if args.cmd in RUN_COMMANDS and not run_less and load_state(root) is None:
-        print(f"NO ACTIVE RUN: no state.json under {run_base(root)}", file=sys.stderr)
+        said = Printed()
+        said.print(f"NO ACTIVE RUN: no state.json under {run_base(root)}", file=sys.stderr)
+        if args.cmd == "wrap-up":
+            # a file a finished run left names its outcome and its pull request, and this
+            # wrap-up knows neither
+            earlier = _read_record_file(outcome_path(root)) or {}
+            if earlier.get("outcome") not in RUN_END_OUTCOMES:
+                return leave(root, "wrap-up", "wrap_up_failed", 1, said.text)
         return 1
 
     if args.cmd == "check":
         words = args.words
-        if words[0] == "begin" and len(words) == 2 and words[1].isdigit():
+        begin = words[0] == "begin" and len(words) == 2 and words[1].isdigit()
+        if begin and not args.mutant:
             rc, lines = check_begin(root, int(words[1]))
             lines = [lines]
         elif len(words) == 1 and words[0].isdigit():
-            rc, lines = check_step(root, int(words[0]))
+            rc, lines = check_step(root, int(words[0]), args.mutant)
         else:
-            ap.error("check takes 'begin N' or 'N'")
+            ap.error("check takes 'begin N' or 'N', and --mutant with N alone")
         for line in lines:
             print(line, file=sys.stderr if rc else sys.stdout)
         return rc
@@ -4248,27 +4935,28 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     if args.cmd == "preflight":
+        said = Printed()
         owner = origin_owner(root)
         # Decided from the origin URL alone, before any network call: there is no
         # reason to reach GitHub for a repo already refused, and a gh error here
         # would mask the real reason.
         owner_why = owner_reason(owner)
         if owner_why:
-            print(
+            said.print(
                 f"PREFLIGHT REFUSED: {owner_why}; auto runs only in repos they own",
                 file=sys.stderr,
             )
-            return 1
+            return leave(root, "preflight", "preflight_refused", 1, said.text)
         slug = origin_repo(root)
         if slug in NEVER_AUTO:
-            print(f"PREFLIGHT REFUSED: {slug} is never an unattended target", file=sys.stderr)
-            return 1
+            said.print(f"PREFLIGHT REFUSED: {slug} is never an unattended target", file=sys.stderr)
+            return leave(root, "preflight", "preflight_refused", 1, said.text)
         # The plan is decided from the tree, so it comes before gh: with gh
         # unavailable the operator still reads "no plan", not the gh failure.
         plan_refusals, plan_warnings = check_plan(root, Path(args.plan))
         for r in plan_refusals:
-            print(f"PREFLIGHT REFUSED: {r}", file=sys.stderr)
-            return 1
+            said.print(f"PREFLIGHT REFUSED: {r}", file=sys.stderr)
+            return leave(root, "preflight", "preflight_refused", 1, said.text)
         # An untracked plan in a fresh clone shows as `??` until it is excluded, and the
         # dirty-tree check below would refuse the run for the pipeline's own file.
         if not plan_is_tracked(root, args.plan):
@@ -4278,8 +4966,8 @@ def main(argv: list[str] | None = None) -> int:
             is_fork = bool(view.get("isFork"))
             default = (view.get("defaultBranchRef") or {}).get("name")
         except Exception as exc:  # gh unavailable -> fail closed with one line
-            print(f"PREFLIGHT FAILED gh: {exc}", file=sys.stderr)
-            return 1
+            said.print(f"PREFLIGHT FAILED gh: {exc}", file=sys.stderr)
+            return leave(root, "preflight", "preflight_failed", 1, said.text)
         git(root, "fetch", "origin", check=False)
         prs, cause = list_next_auto_prs(root)
         reasons = preflight_checks(
@@ -4293,8 +4981,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if reasons:
             for r in reasons:
-                print(f"PREFLIGHT REFUSED: {r}", file=sys.stderr)
-            return 1
+                said.print(f"PREFLIGHT REFUSED: {r}", file=sys.stderr)
+            return leave(root, "preflight", "preflight_refused", 1, said.text)
         gh(["label", "create", "next-auto", "--force"], root=root)
         ensure_ignored(root, ".claude/")
         ensure_ignored(root, RUN_SUBDIR + "/")
@@ -4303,43 +4991,46 @@ def main(argv: list[str] | None = None) -> int:
         # the plan-time warnings, once, after every check has passed: a step that names a
         # gate-config stem without its basename will fail the gate at its edit
         for w in plan_warnings:
-            print(f"PREFLIGHT WARN {w}", file=sys.stderr)
-        print("PREFLIGHT OK")
-        return 0
+            said.print(f"PREFLIGHT WARN {w}", file=sys.stderr)
+        said.print("PREFLIGHT OK")
+        return leave(root, "preflight", "preflight_ok", 0, said.text)
 
     if args.cmd == "start":
+        said = Printed()
         # same order as preflight: the origin URL, then the plan from the tree, then gh
         slug = origin_repo(root)
         if slug in NEVER_AUTO:
-            print(f"START FAILED: {slug} is never an unattended target", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED: {slug} is never an unattended target", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         # the owner allow-list, as preflight and merge apply it (sweep spec R2)
         owner_why = owner_reason(slug.split("/", 1)[0] if slug else None)
         if owner_why:
-            print(f"START FAILED: {owner_why}; auto runs only in repos they own", file=sys.stderr)
-            return 1
+            said.print(
+                f"START FAILED: {owner_why}; auto runs only in repos they own", file=sys.stderr
+            )
+            return leave(root, "start", "start_failed", 1, said.text)
         plan_refusals, _warnings = check_plan(root, Path(args.plan))
         for r in plan_refusals:
-            print(f"START FAILED: {r}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED: {r}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         # the plan's approval is on the record before any step runs (ai-dlc-record R13)
         rc, reason = plan_approval(root, args.plan)
         if rc:
-            print(f"START FAILED{':' if rc == 1 else ''} {reason}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED{':' if rc == 1 else ''} {reason}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         try:
             conflict = shares_conflict(root, args.plan)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-            print(f"START FAILED: {exc!r}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED: {exc!r}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         if conflict:
-            print(f"START FAILED: {conflict}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED: {conflict}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         try:
             view = gh_repo_view(root)
         except Exception as exc:  # gh unavailable -> fail closed with one line, no run
-            print(f"START FAILED gh: {exc}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED gh: {exc}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         default = (view.get("defaultBranchRef") or {}).get("name") or "main"
         try:
             state = start(
@@ -4349,13 +5040,14 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=args.run_id,
                 steps_per_invocation=args.steps,
                 sync=not args.no_sync,
+                review=not args.no_review,
             )
         except RuntimeError as exc:
-            print(f"START FAILED {exc}", file=sys.stderr)
-            return 1
+            said.print(f"START FAILED {exc}", file=sys.stderr)
+            return leave(root, "start", "start_failed", 1, said.text)
         print(f"RUN STARTED {state['run_id']}")
         print(GOAL_LINE)
-        return 0
+        return leave(root, "start", "running", 0)
 
     if args.cmd == "size":
         state = load_state(root)
@@ -4378,7 +5070,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "gate":
         try:
             ok, reason = gate(root, args.n)
-        except (DefinitionError, ProveRedApparatusError) as exc:
+        except (DefinitionError, ProveRedApparatusError, MutationApparatusError) as exc:
             print(f"GATE APPARATUS step {args.n}: {exc}", file=sys.stderr)
             return 2
         print(f"GATE {'PASS' if ok else 'FAIL'} step {args.n}: {reason}")
@@ -4422,12 +5114,12 @@ def main(argv: list[str] | None = None) -> int:
         title = args.fix if args.fix is not None else args.title
         rc, line = commit_attended(root, args.n, title, fix=args.fix is not None)
         print(line, file=sys.stdout if rc == 0 else sys.stderr)
-        return rc
+        return rc if rc else leave(root, "commit", "attended", 0, step=args.n)
 
     if args.cmd == "commit":
         rc, line = commit_run(root, args.n, args.title)
         print(line, file=sys.stdout if rc == 0 else sys.stderr)
-        return rc
+        return rc if rc else leave(root, "commit", "running", 0)
 
     if args.cmd == "review-package":
         print(f"REVIEW {review_package(root, args.n, base=args.base)}")
@@ -4449,7 +5141,7 @@ def main(argv: list[str] | None = None) -> int:
         state["attempt"] = attempt + 1
         save_state(state)
         print(f"REVERTED step {args.n}; patch saved at {patch}")
-        return 0
+        return leave(root, "revert", "running", 0)
 
     if args.cmd == "set":
         note = Path(args.note_file).read_text(encoding="utf-8").strip() if args.note_file else ""
@@ -4460,18 +5152,18 @@ def main(argv: list[str] | None = None) -> int:
             if args.state == "done":
                 rc, line = set_done_attended(root, args.n, note)
                 print(line, file=sys.stdout if rc == 0 else sys.stderr)
-                return rc
+                return rc if rc else leave(root, "set", "attended", 0, step=args.n)
             _set_plan_status(root, "prompt_plan.md", args.n, args.state, note)
             print(f"SET step {args.n} {args.state}")
-            return 0
+            return leave(root, "set", "attended", 0, step=args.n)
         if args.state == "done":
             # in a run: the same core over <run-dir>/result-K.json and the worktree plan
             rc, line = set_done_run(root, args.n, note)
             print(line, file=sys.stdout if rc == 0 else sys.stderr)
-            return rc
+            return rc if rc else leave(root, "set", "running", 0)
         set_step(root, args.n, args.state, note)
         print(f"SET step {args.n} {args.state}")
-        return 0
+        return leave(root, "set", "running", 0)
 
     if args.cmd == "append":
         append_plan(root, args.section, Path(args.note_file).read_text(encoding="utf-8"))
@@ -4479,6 +5171,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "wrap-up":
+        said = Printed()
         try:
             result = wrap_up(
                 root,
@@ -4487,21 +5180,31 @@ def main(argv: list[str] | None = None) -> int:
                 review_skipped=args.review_skipped,
             )
         except WrapUpRefusedError as exc:
-            print(f"WRAP-UP REFUSED: {exc}", file=sys.stderr)
-            return 1
+            said.print(f"WRAP-UP REFUSED: {exc}", file=sys.stderr)
+            return leave(root, "wrap-up", "wrap_up_refused", 1, said.text)
         except RuntimeError as exc:
-            print(f"WRAP-UP FAILED: {exc}", file=sys.stderr)
-            return 1
+            said.print(f"WRAP-UP FAILED: {exc}", file=sys.stderr)
+            return leave(root, "wrap-up", "wrap_up_failed", 1, said.text)
+        ended = {
+            "run": result["run"],
+            "record_failure": result["record"],
+            "pr": {
+                "number": result["pr_number"],
+                "url": result["pr_url"] or None,
+                "head": result["head"],
+                "no_pr": result["no_pr"],
+            },
+        }
         if result["no_pr"]:
             print(f"RUN STOPPED {result['reason']} {NO_PR_SUFFIX}")
-            return 0
+            return leave(root, "wrap-up", result["outcome"], 0, result["reason"], **ended)
         pr = f" PR #{result['pr_number']}" if result["pr_number"] is not None else ""
         print(f"RUN STOPPED {result['reason']}{pr}")
         print(result["pr_url"])
         if result["record"]:
             print(f"RECORD FAILED after{pr or ' the PR'}: {result['record']}", file=sys.stderr)
-            return 2
-        return 0
+        rc = 2 if result["record"] else 0
+        return leave(root, "wrap-up", result["outcome"], rc, result["reason"], **ended)
 
     return 1
 

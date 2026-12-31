@@ -38,7 +38,8 @@ the orchestrator reverts your work.
 2. **Never commit.** Do not run `git commit`, `git add`, or any other mutating git
    command. The gate checks that HEAD has not moved; a commit from you is a rule break
    and fails the step. Leave your work in the working tree. The orchestrator stages,
-   gates, and commits.
+   gates, and commits. The engine stages your work itself when it runs, the red proof
+   included.
 3. **Never edit the gate's own config.** Do not touch `conftest.py`, `pytest.ini`,
    `tox.ini`, `.pre-commit-config.yaml`, `Makefile`, `CLAUDE.md`, or any pytest or ruff
    configuration unless the brief names that exact file. Weakening the instrument that
@@ -63,18 +64,35 @@ the orchestrator reverts your work.
    already there for async, errors, models, and tests.
 2. Write the failing test. Run the Test command from the Conventions. **Capture the
    command and the failing output.** That is your RED evidence.
-3. Implement the smallest change that makes it pass. No speculative code, no "while I'm
+3. Prove the test red before you implement. Skip this move on a fix round that changes only
+   comment lines or `.md`, `.rst` and `.txt` files: it has no red to prove, and the gate asks
+   for none. A docstring counts as code, so a round that changes one does not skip it. First
+   create each new module the step adds as an empty file at its planned path: without it the
+   engine reads your test's import as a module that is not the step's. Then run the command
+   on the last line of the brief, `Red proof:`, as it is written. Exit 0: go on. A refusal
+   that the tests pass at the base: fix the test first, then run it again. A line starting
+   `PROVE-RED APPARATUS:`: you may correct two things, a name your test misspells against the
+   brief or the code and an empty file you did not create at its planned path. Correct it
+   and run the command once more. Never change a planned path, a package's layout or what
+   your test imports to get past the proof, and do not look in the engine for a layout it
+   accepts: no ruling covers that. If there is neither to correct, or the line comes back,
+   stop, implement nothing, and return BLOCKED quoting the line. The gate runs its own red
+   proof whatever this one said.
+4. Implement the smallest change that makes it pass. No speculative code, no "while I'm
    here" refactors, nothing the step did not ask for.
-4. Run the Test command again. **Capture the command and the passing output.** That is
+5. Run the Test command again. **Capture the command and the passing output.** That is
    your GREEN evidence.
-5. Run the mutation check, unless the brief's `Mutation:` line says `n/a` (it states the
+6. Run the mutation check, unless the brief's `Mutation:` line says `n/a` (it states the
    reason). The check: take the guard your new test asserts on, break it one way, run the
    test, require red; restore it, break it the other way, run the test, require red
    again; restore, and re-run to green. A test that stays green when you break the thing
    it guards is not testing anything. **Record what you mutated and the result of each
-   run.**
-6. Run the Lint command. Fix what it reports in your own code.
-7. Self-review your diff with fresh eyes: did you build everything the step asked and
+   run.** This check is how you know the mutant you declare in your report kills: the gate
+   applies it again itself, last, in a fresh scratch of your staged tree, so a mutant the
+   same size as the original is safe there. A mutant that makes a test loop is stopped at
+   three times the unmutated run's time, 60 seconds at least, and counts as a kill.
+7. Run the Lint command. Fix what it reports in your own code.
+8. Self-review your diff with fresh eyes: did you build everything the step asked and
    nothing it did not; do names say what things do; are the tests asserting real behavior
    rather than mock behavior; is the test output pristine, with no stray warnings. Fix
    what you find before reporting.
@@ -130,6 +148,15 @@ the reviewer. Put the full report first, then the status block. The report cover
 - **GREEN evidence:** the exact command and the relevant passing output after.
 - **Mutation evidence:** what you mutated, both directions, and the result of each run.
   If the brief says `Mutation: n/a`, write `Mutation: n/a` and the brief's stated reason.
+  Otherwise end it with one or two lines of the form `Mutant: <path>: <old> => <new>`,
+  each written once with real values and never the form itself. Write the line plain and end
+  it with the replacement: no backticks around it, its path or its texts, unless they are
+  the file's own, and no note or reason after it, which the gate would read as code. It
+  names a non-test file your step changed, UTF-8 text and no symlink, text that occurs
+  exactly once in it on a line your step added or changed, and the replacement your check
+  showed the tests kill. The gate refuses the step without one. A step proved by its brief's `Guard-mutation:` line
+  declares none, and neither does a step whose changes to non-test files only delete lines:
+  the red run at the base is its proof.
 - **Lint:** the command and its result.
 - Files changed.
 - Every ruling, in the `Ruling:` shape above.

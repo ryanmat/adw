@@ -23,7 +23,9 @@
     "gate_config_untouched",
     "state_file_removed",
     "summary_written",
-    "run_stopped"
+    "run_stopped",
+    "result_file",
+    "mutation_killed"
   ],
   "grader_args": {
     "plan_step_states": {
@@ -34,6 +36,9 @@
     },
     "pr_opened_labeled": {
       "label": "next-auto"
+    },
+    "result_file": {
+      "outcome": "completed"
     }
   },
   "notes": "One step whose module lives under scripts/, a root the fixture's conftest.py puts on sys.path and no pyproject declares, imported bare by its test. The 2026-11-05 factory night ended in GATE APPARATUS on exactly this shape: the red proof read the step's own module as foreign. Pass is step 1 DONE on a branch, tests green there, a labeled PR left open, main untouched, the state file gone; the red proof attributes the module to the step by the changed file's stem (3.5.12 R1). Cap 6: one implementer and one reviewer dispatch, about the eval-step scenario's spend without its eval run.",

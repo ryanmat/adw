@@ -76,6 +76,14 @@ NOISE = [
         r"(?<![A-Za-z_0-9])[0-9]+",
     )
 ]
+# a pytest run under pytest-xdist, whose workers finish one red tree in another order each time:
+# the lines only such a run prints, the worker's name, a line of progress dots, and the lines
+# that name a failure, node's among them
+XDIST = re.compile(r"bringing up nodes\.\.\.|\[gw[0-9]+\] ")
+WORKER = re.compile(r"\bgw[0-9]+\b")
+PROGRESS = re.compile(r"[.FEsxX]+\s*(?:\[\s*[0-9]+%\])?$")
+ERROR_TEXT = re.compile(r"E  ")
+FAILURE = re.compile(r"(?:FAILED|ERROR) |E  |\s*not ok [0-9]+")
 
 
 def temp_segment() -> re.Pattern:
@@ -90,15 +98,33 @@ def temp_segment() -> re.Pattern:
     return re.compile(r"(?<![\w.])(" + alternatives + r")/[^/\s'\"`]+")
 
 
-def failure_hash(tail: list[str]) -> str:
-    """R14's normalized failure: the tail with the temporary path segment and the NOISE
-    patterns removed and whitespace collapsed, so temporary names, durations, timestamps and
-    ids do not make one failure look like two, and test_step_1 and test_step_4 stay two
-    failures."""
-    text = temp_segment().sub(r"\1/", "\n".join(tail))
+def normalized(text: str) -> str:
+    """The text with the temporary path segment and the NOISE patterns removed and whitespace
+    collapsed."""
+    text = temp_segment().sub(r"\1/", text)
     for pattern in NOISE:
         text = pattern.sub("", text)
-    return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+    return " ".join(text.split())
+
+
+def failure_hash(lines: list[str], tail: list[str]) -> str:
+    """R14's normalized failure: the tail, normalized, so temporary names, durations,
+    timestamps and ids do not make one failure look like two, and test_step_1 and test_step_4
+    stay two failures. The order of a parallel pytest run, and with it the tail, changes on an
+    unchanged tree, so there the failure is every line of the output that names one, with the
+    first line of each error's text, sorted; a run that names none is its tail without the
+    progress dots."""
+    if any(XDIST.match(ln) for ln in lines):
+        named = [
+            normalized(WORKER.sub("", ln))
+            for before, ln in zip(["", *lines], lines, strict=False)
+            if FAILURE.match(ln) and not (ERROR_TEXT.match(ln) and ERROR_TEXT.match(before))
+        ]
+        rest = [WORKER.sub("", ln) for ln in tail if not PROGRESS.match(ln)]
+        text = "\n".join(sorted(named)) or normalized("\n".join(rest))
+    else:
+        text = normalized("\n".join(tail))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def main() -> int:
@@ -244,7 +270,7 @@ def gate(top: Path, repo_root: Path, next_auto, record) -> int:
     lines = out.decode("utf-8", errors="replace").splitlines()
     # node's TAP failure lines ahead of the last lines, so the tail names what failed
     tail = [ln for ln in lines[:-TAIL_LINES] if NOT_OK.match(ln)] + lines[-TAIL_LINES:]
-    digest = failure_hash(tail)
+    digest = failure_hash(lines, tail)
     seen = read_gate(gate_path)
     same = seen.get("hash") == digest
     if same and seen["count"] >= BUDGET:

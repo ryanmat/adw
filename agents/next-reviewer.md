@@ -39,14 +39,19 @@ too: "left it per YAGNI", "kept it simple deliberately", or any other justificat
 implementer grading their own work. Judge the code on its merits. A stated rationale never
 downgrades a finding's severity.
 
-Two things in the report are load-bearing for this pipeline, and their absence is itself a
-finding:
+Two things in the report are load-bearing for this pipeline:
 
 - **RED evidence** showing the new test failing before the implementation existed, and
   **GREEN evidence** after. The orchestrator also proves red mechanically, but a report
   that cannot show its own red run is a process failure worth naming.
-- **Mutation evidence**, unless the brief's `Mutation:` line says `n/a` with a reason. A
-  step that skipped the mutation check without that line is an Important finding.
+- **The declared mutant**, the report's `Mutant:` line, on a step whose `Mutation:` line
+  says `required` or a fix round that declares one. The orchestrator applied it and saw the
+  tests go red, so its evidence is
+  not yours to look for. Judge whether the declared mutant breaks the guard the new test
+  asserts on. One that breaks something else, or only stops the file from loading, is an
+  Important finding. An attended chunk review has no report: read each step's value and its
+  `Mutant:` lines in the package's `Steps in this chunk` section. A `required` step that
+  shows no check result there ran no mutant, and its status note has to say why.
 
 Warnings or other noise in the reported test output are findings. Test output should be
 pristine.

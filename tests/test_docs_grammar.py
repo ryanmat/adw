@@ -304,7 +304,7 @@ def test_marketplace_lists_adw_at_the_repo_root():
     assert entry["version"] == plugin["version"]
 
 
-RELEASE_VERSION = "3.5.12"
+RELEASE_VERSION = "3.5.13"
 
 
 def test_manifests_read_the_release_version_and_agree():
@@ -355,14 +355,15 @@ def test_goal_line_names_plugin_command():
 
 def test_scenario_prompts_name_plugin_command():
     files = sorted(SCENARIOS.glob("*.json"))
-    assert len(files) == 10, [f.name for f in files]
+    assert len(files) == 12, [f.name for f in files]
     attended = {"attended-chunk-stop", "attended-check-blocks-gaming"}
     for f in files:
         prompt = json.loads(f.read_text())["prompt"]
         if f.stem in attended:
             assert prompt == "/adw:next", f"{f.name}: {prompt!r}"
         else:
-            assert re.fullmatch(r"/adw:next auto( \d+)?", prompt), f"{f.name}: {prompt!r}"
+            auto = r"/adw:next auto( \d+)?" + (" no-review" if f.stem == "review-off" else "")
+            assert re.fullmatch(auto, prompt), f"{f.name}: {prompt!r}"
 
 
 def test_readme_names_no_cp_loop():
@@ -820,9 +821,7 @@ def test_next_md_announces_the_batch_through_the_batch_subcommand():
 
 def test_next_md_per_step_procedure_places_check_begin_and_check():
     items = _per_step_items()
-    started = next(
-        k for k, it in enumerate(items) if "python3 $PLAN set prompt_plan.md N in-progress" in it
-    )
+    started = next(k for k, it in enumerate(items) if "python3 $AUTO set N in-progress" in it)
     assert "python3 $AUTO check begin N" in items[started + 1], items[started + 1]
     lint = next(k for k, it in enumerate(items) if it.split("**")[1] == "Lint.")
     check = next(k for k, it in enumerate(items) if "python3 $AUTO check N" in it)
@@ -833,7 +832,7 @@ def test_next_md_per_step_procedure_places_check_begin_and_check():
 STOP_ITEM_MARKS = {
     "a": ("red after the second attempt", "failed `check`", "red attempt"),
     "b": ("`BLOCKED`", "apparatus", "decision", "eval apparatus"),
-    "c": ("genuine decision", "set prompt_plan.md N blocked-decision", "Decisions"),
+    "c": ("genuine decision", "$AUTO set N blocked-decision", "Decisions"),
     "d": ("dirty tree at step start",),
     "e": ("Critical", "one fix round"),
 }
@@ -958,8 +957,8 @@ def test_runbook_lists_the_auto_mode_allow_rules():
     rules = re.findall(r"^- `Bash\((.*?)\)`$", section, re.M)
     assert rules, "no Bash(...) rules in the section"
     subs = (
-        "check", "commit", "review-package", "merge", "verdict", "record-commit", "pr-opened",
-        "done-verdict",
+        "check", "set", "commit", "review-package", "merge", "verdict", "record-commit",
+        "pr-opened", "done-verdict",
     )  # fmt: skip
     for sub in subs:
         assert any(
@@ -1126,8 +1125,8 @@ def _auto_section() -> str:
 
 
 def test_r11_next_md_unattended_green_sets_the_step_done_before_commit():
-    """ai-dlc-record R11: commit K reads the step's note for the record's mutation value, so
-    the unattended loop sets the step done before it commits, as the attended loop does."""
+    """ai-dlc-record R11: the plan's Status edit rides in the step's own commit, so the
+    unattended loop sets the step done before it commits, as the attended loop does."""
     green = next(ln for ln in _auto_section().splitlines() if ln.startswith("4. **Green:**"))
     assert green.index("python3 $AUTO set K done --note-file") < green.index(
         "python3 $AUTO commit K"
@@ -1172,7 +1171,8 @@ def test_r12_next_md_attended_commit_names_the_result_file_and_the_record_failur
     for mark in ("`step.done`", "`COMMIT REFUSED`", "RECORD FAILED", "never re-run"):
         assert mark in commit_item, mark
     done = sec[sec.index("**Mark it done**") : start]
-    assert "`mutation killed`" in done
+    assert "`commit N` keeps the result file's `mutation` value" in done
+    assert "mutation killed" not in sec
 
 
 def test_r12_next_md_clean_tree_checks_leave_the_record_file_alone():
@@ -1382,7 +1382,7 @@ def test_r14_next_md_marks_the_step_failed_at_the_stop_on_red():
     doc = (COMMANDS / "next.md").read_text()
     on_red = doc[doc.index("**On red.**") :]
     on_red = " ".join(on_red[: on_red.index("\n\n")].split())
-    assert "python3 $PLAN set prompt_plan.md N failed --note-file /tmp/note.txt" in on_red
+    assert "python3 $AUTO set N failed --note-file /tmp/note.txt" in on_red
     hook = " ".join(doc[doc.index("The plugin's Stop hook") :].split("\n\n", 1)[0].split())
     assert "a step that is not `IN PROGRESS`" in hook
 
@@ -1408,7 +1408,7 @@ def test_next_md_marks_an_apparatus_stop_on_the_plan():
     it stops on an apparatus code or CHECK APPARATUS, so the Stop hook stands down there as it
     does at the stop on red and the stop on a decision."""
     doc = (COMMANDS / "next.md").read_text()
-    assert "python3 $PLAN set prompt_plan.md N blocked-apparatus --note-file" in doc
+    assert "python3 $AUTO set N blocked-apparatus --note-file" in doc
     item_13 = doc[doc.index("13. **Commit on green.**") :].split("14. **Next step.**")[0]
     item_13 = " ".join(item_13.split())
     assert "`COMMIT APPARATUS`" in item_13 and "stop (b)" in item_13
@@ -1435,7 +1435,7 @@ def test_next_md_marks_the_item_1_stop_at_an_open_step_blocked_decision():
     item_1 = " ".join(before.split("2. **Record the batch base.**")[0].split())
     assert "first open step is `IN PROGRESS`" in item_1
     assert "stop (c)" in item_1
-    assert "python3 $PLAN set prompt_plan.md N blocked-decision --note-file /tmp/note.txt" in item_1
+    assert "python3 $AUTO set N blocked-decision --note-file /tmp/note.txt" in item_1
     assert "`Decision: resume or revert step N's earlier work`" in item_1
     # a resume records the batch base the boundary reads, then continues the step where it is:
     # at item 5 on its check record, at item 4 when check begin never wrote one
@@ -1465,7 +1465,7 @@ def test_next_md_sets_done_through_the_engine_and_names_the_exemption():
     and appends the evidence clause; item 11 names the Test-repo exemption in one sentence."""
     doc = (COMMANDS / "next.md").read_text()
     assert "python3 $AUTO set N done --note-file" in doc
-    assert "$PLAN set prompt_plan.md N done" not in doc
+    assert "$PLAN set" not in doc
     item_11 = doc.split("11. **Check.**", 1)[1].split("12. **Mark it done**", 1)[0]
     assert "Test-repo" in item_11
 
@@ -1492,15 +1492,14 @@ def test_next_md_item_12_appends_the_fix_round_after_the_record():
 
 
 # 3.5.11 spec R8: the command text and this pin change in the step that lands the behaviour
-def test_next_md_item_12_exempts_a_comment_only_fix_round_from_the_mutation_words():
-    """3.5.11 spec R1 (ryanmat/adw#7): item 12 says a comment-only fix round needs no mutation
-    words and its commit records `mutation: n/a`, and names the re-run against the fixed tests
-    as the way through otherwise."""
+def test_next_md_item_12_asks_no_round_for_mutation_words():
+    """adw 3.5.13 (spec Requirement 1): `set N done` judges no mutation claim, so item 12 names
+    no exemption from one; item 11 says which rounds need no mutant."""
     doc = (COMMANDS / "next.md").read_text()
     item_12 = doc.split("12. **Mark it done**", 1)[1].split("13. **Commit on green.**", 1)[0]
-    assert "a comment-only fix round" in item_12
-    assert "re-run them against the fixed tests" in item_12
-    assert "`mutation: n/a`" in item_12
+    assert "the note need not claim the kill" in item_12
+    assert "a comment-only fix round" not in item_12
+    assert "mutation claim" not in item_12
 
 
 def test_next_md_item_12_names_the_focused_run_note_form():
@@ -1718,12 +1717,12 @@ def test_r16_plan_tdd_md_names_the_shares_line(needle):
 
 
 def test_r16_item_4_sets_a_refused_step_back_to_pending():
-    """rul-3c4db5a3fb, fix round: an IN PROGRESS step counts as live, so a pane refused at its
+    """The Shares check, fix round: an IN PROGRESS step counts as live, so a pane refused at its
     begin sets the step back, or it refuses the other pane's next begin."""
     item = _next_md_item(4, "Record the base.")
     assert (
         "On that refusal a step item 3 marked started goes back with "
-        "`python3 $PLAN set prompt_plan.md N pending` and the loop stops, naming the other tree"
+        "`python3 $AUTO set N pending` and the loop stops, naming the other tree"
     ) in item
     # round 3: the boundary fix round begins a DONE step with no item 3, and a PENDING step
     # would stand the Stop hook down for the whole fix
@@ -1748,6 +1747,25 @@ def test_spec_md_names_the_optional_intent_header_line():
     assert "Intent: <id>" in rules
     assert "docs/intents/" in rules
     assert "never asks" in rules and "any mode" in rules
+
+
+# ---- the subagent keep-condition rule in the spec command -------------------------------------
+
+
+def test_spec_md_makes_a_proposed_subagent_name_its_keep_condition():
+    """/adw:spec defaults model behavior to one agent loop: a subagent in the spec names which
+    of the four conditions earns it, and anything else is a skill or a tool of that loop."""
+    rules = _section((COMMANDS / "spec.md").read_text(), "## Shared rules")
+    line = next(ln for ln in rules.splitlines() if ln.startswith("- One agent loop is the default"))
+    assert "names the condition that earns it" in line
+    for condition in (
+        "crowd the main context",
+        "in parallel",
+        "conflict with the main loop",
+        "has not seen the author's reasoning",
+    ):
+        assert condition in line, f"the subagent rule lacks {condition!r}"
+    assert "a skill or a tool" in line
 
 
 def test_plan_tdd_grammar_carries_the_optional_intent_line():
@@ -1840,7 +1858,7 @@ def test_next_md_migrate_names_the_two_moves_that_clean_the_tree():
 
 
 def test_next_md_names_review_skipped_once_in_item_7_and_once_in_stopping():
-    """3.5.12 R2 (rul-df43122a34): item 7 opens with the commit-means-wrap-up rule and names
+    """3.5.12 R2: item 7 opens with the commit-means-wrap-up rule and names
     the flag once; the Stopping paragraph says a budget, turn or context stop after a commit
     is a wrap-up and names the flag once, so a coordinator at its budget finds the command."""
     sec = _auto_section()
@@ -1855,10 +1873,53 @@ def test_next_md_names_review_skipped_once_in_item_7_and_once_in_stopping():
     assert "never a bare end of turn" in stopping
     assert "ends its turn without `wrap-up` only when nothing is committed" in stopping
     assert stopping.count("--review-skipped budget") == 1
+    assert "except on a run started with `no-review`, which refuses the flag" in stopping
+
+
+def test_next_md_forwards_no_review_to_start_and_dispatches_no_reviewer():
+    """adw 3.5.13 (spec Requirement 2): the hint names the argument, the Start paragraph says
+    the coordinator forwards it, and item 7 says what such a run leaves out."""
+    hint = (COMMANDS / "next.md").read_text().splitlines()[2]
+    assert hint == 'argument-hint: "[auto [N] [no-review]]"'
+    sec = _auto_section()
+    start = sec[sec.index("**Start.**") : sec.index("**Per step**")]
+    assert "`python3 $AUTO start prompt_plan.md --no-review`" in start
+    assert "`/adw:next auto [N] no-review`" in start
+    item7 = next(ln for ln in sec.splitlines() if ln.startswith("7. "))
+    assert (
+        "On a run started with `no-review`, whose `state.json` carries `review: off`, the "
+        "coordinator dispatches no reviewer and goes from `commit K` to the next step"
+    ) in item7
+
+
+def test_next_md_item_7_says_a_plain_wrap_up_marks_an_unreviewed_run_itself():
+    """adw 3.5.13 (spec Requirement 2): the marker does not wait for the flag."""
+    item7 = next(ln for ln in _auto_section().splitlines() if ln.startswith("7. "))
+    assert "A plain `wrap-up` marks an unreviewed run itself" in item7
+    for words in ("`(review skipped: unstated)`", "`(review off)`", "first-round verdict"):
+        assert words in item7, words
+
+
+def test_next_md_item_7_says_an_open_review_is_marked_whatever_the_flag():
+    """adw 3.5.13 (spec Requirement 2, I2): the latest round decides, for the commit it covers."""
+    item7 = next(ln for ln in _auto_section().splitlines() if ln.startswith("7. "))
+    for words in (
+        "whose latest round is `NeedsFixes`, or whose last commit no round covers",
+        "`(review open)`, with or without the flag",
+        "is refused on a run whose every committed step has an approving review of its last commit",
+        "back to the step's first base, with the step's verdict files",
+    ):
+        assert words in item7, words
+
+
+def test_the_reviewer_judges_the_mutant_of_a_fix_round_that_declares_one():
+    """A fix round on an n/a step declares a mutant too, so the step's header does not decide."""
+    agent = " ".join((AGENTS / "next-reviewer.md").read_text(encoding="utf-8").split())
+    assert "`Mutation:` line says `required` or a fix round that declares one" in agent
 
 
 def test_next_md_item_2_resumes_a_turn_limit_stop_once_then_hands_back():
-    """3.5.12 R3 (rul-4940738836): the 2026-11-04 factory night resumed an implementer
+    """3.5.12 R3: the 2026-11-04 factory night resumed an implementer
     that stopped at its 60-turn limit and the resumed lane ran 114 turns at 186k context.
     Item 2 says the coordinator resumes once, with one message naming the worktree's state
     and asking for the report, and a second limit on the same step is a revert and a decision
@@ -1884,7 +1945,7 @@ def test_next_md_item_2_resumes_a_turn_limit_stop_once_then_hands_back():
 
 
 def test_next_md_and_the_reviewer_carry_the_three_re_review_forms():
-    """3.5.12 R4 (rul-5a7bc322a6): the re-review verdict line has three forms, the first two
+    """3.5.12 R4: the re-review verdict line has three forms, the first two
     map to Approved and the third to NeedsFixes, in both modes; the record names the open
     Minors through --open-minor; the reviewer's Minor definition says never blocking."""
     forms = (
@@ -1916,7 +1977,7 @@ def test_next_md_and_the_reviewer_carry_the_three_re_review_forms():
 
 
 def test_next_md_fix_round_covers_any_step_of_the_chunk_and_commits_as_a_fix():
-    """3.5.12 R5 (rul-a4012a6d7c): a Critical on any step of the chunk is addressed in one fix
+    """3.5.12 R5: a Critical on any step of the chunk is addressed in one fix
     round based at the chunk's last commit, committed with a fix(...) subject through
     `commit N --fix`; the auto round's commit carries fix(step-K):."""
     sec = _attended_section()
@@ -1942,3 +2003,206 @@ def test_next_md_boundary_paragraph_names_the_skip_line_once():
     assert paragraph.count("COMMIT SKIPPED boundary") == 1
     assert "untracked" in paragraph and "exit 0" in paragraph
     assert doc.count("COMMIT SKIPPED boundary") == 1
+
+
+# ---- adw 3.5.13 Step 6: the declared mutant in the run's text (spec Requirement 1) ------------
+
+
+def test_next_implementer_asks_for_the_mutant_lines_and_keeps_the_hand_check():
+    """The hand check stays as how the implementer knows its mutant kills, the report asks for
+    one or two Mutant: lines with real values, and no line of the agent text opens with the
+    form, which a report copying it out would declare as a mutant."""
+    text = (AGENTS / "next-implementer.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert "break it one way, run the test, require red" in flat
+    assert "one or two lines of the form `Mutant: <path>: <old> => <new>`" in flat
+    assert "written once with real values" in flat
+    assert (
+        "Write the line plain and end it with the replacement: no backticks around it, its path "
+        "or its texts, unless they are the file's own, and no note or reason after it, which the "
+        "gate would read as code."
+    ) in flat
+    assert "a mutant the same size as the original is safe there" in flat
+    assert not any(ln.strip().lstrip("-* ").startswith("Mutant: ") for ln in text.splitlines())
+
+
+def test_next_md_item_3_says_the_gate_applies_the_reports_mutants_last():
+    item_3 = next(ln for ln in _auto_section().splitlines() if ln.startswith("3. "))
+    assert "Last, on a step whose `Mutation:` line is not `n/a`" in item_3
+    assert "`<run-dir>/report-K.md`" in item_3
+    for words in ("`mutation:`", "`mutation survived:`", "a red unmutated run is `GATE APPARATUS`"):
+        assert words in item_3
+
+
+# ---- adw 3.5.13 Step 8: the declared mutant in the attended text (spec Requirement 1) ----------
+
+
+def test_next_md_attended_items_keep_the_hand_check_and_declare_its_mutant_to_check_n():
+    """Item 8 stays the hand check, which finds the mutant; item 11 hands it to `check N
+    --mutant`, at most twice, and names each value the result file can carry."""
+    items = _per_step_items()
+    hand = next(it for it in items if it.startswith("8. "))
+    assert "**Mutation check**" in hand and "require red again" in hand
+    assert "item 11" in hand
+    check = next(it for it in items if it.startswith("11. "))
+    assert '`python3 $AUTO check N --mutant "<path>: <old> => <new>"`' in check
+    assert "at most twice" in check
+    for words in (
+        "`mutation: no mutant declared",
+        "`mutation survived:",
+        "a red unmutated run is `CHECK APPARATUS`",
+        "A fix round that changes code declares its mutants again",
+        "`killed` with its `mutants`",
+        "`guard`",
+        "`external`",
+        "are refused before anything runs and count no attempt",
+    ):
+        assert words in check, words
+
+
+def test_the_mutation_text_names_the_limit_the_deleting_step_and_the_fix_round():
+    """Both loops and the implementer say what a looping mutant is, which targets are refused
+    and that a step that only deletes lines declares none; the attended text says a fix round
+    on an n/a step takes a mutant."""
+    items = _per_step_items()
+    check = next(it for it in items if it.startswith("11. "))
+    item_3 = next(ln for ln in _auto_section().splitlines() if ln.startswith("3. "))
+    agent = (AGENTS / "next-implementer.md").read_text(encoding="utf-8")
+    for text in (check, item_3, agent):
+        flat = " ".join(text.split())
+        assert "three times the unmutated run's time, 60 seconds at least" in flat
+        assert "a step whose changes to non-test files only delete lines" in flat
+        assert "symlink" in flat and "UTF-8 text" in flat
+    for text in (check, item_3):
+        assert "`timed_out`" in text and "`mutation_reason`" in text
+    assert "and on any fix round that changes a non-test file" in check
+    assert "declares its mutants again, on an `n/a` step too" in check
+    assert "any on an `n/a` step's first round are refused before anything runs" in check
+    hand = next(it for it in items if it.startswith("8. "))
+    assert "this is not a fix round that changes a non-test file" in hand
+
+
+def test_the_attended_reviewer_reads_the_mutants_from_the_package():
+    """An attended step has no report, so the package carries its mutation value and mutants."""
+    sec = _attended_section()
+    boundary = sec[sec.index("**At the chunk boundary.**") :]
+    assert "with each step's `mutation` value and its mutants" in boundary
+    flat = " ".join((AGENTS / "next-reviewer.md").read_text(encoding="utf-8").split())
+    assert "An attended chunk review has no report" in flat
+    assert "`Steps in this chunk` section" in flat
+
+
+def test_next_md_attended_note_example_claims_no_mutation_kill():
+    [example] = [ln for ln in _attended_section().splitlines() if "printf '" in ln and "PASS" in ln]
+    assert "mutation" not in example and "CHECK PASS" in example
+
+
+# ---- adw 3.5.13 Step 20: the implementer's early red proof (spec Requirement 4) ----------------
+
+
+def _implementer_moves():
+    """The numbered moves of the implementer's `How to work the step`, each on one line."""
+    text = (AGENTS / "next-implementer.md").read_text(encoding="utf-8")
+    section = text.split("## How to work the step\n", 1)[1].split("\n## ", 1)[0]
+    return [" ".join(m.split()) for m in re.split(r"^(?=\d+\. )", section, flags=re.M)[1:]]
+
+
+def test_next_implementer_runs_the_red_proof_between_the_test_and_the_code():
+    """The move names the brief's line, which step-begin writes, and says what each outcome of
+    the command means."""
+    moves = _implementer_moves()
+    assert [m.split(". ")[0] for m in moves] == [str(n) for n in range(1, len(moves) + 1)]
+    at = next(i for i, m in enumerate(moves) if "`Red proof:`" in m)
+    assert "Write the failing test" in moves[at - 1]
+    assert "Implement the smallest change" in moves[at + 1]
+    move = moves[at]
+    assert "last line of the brief" in move
+    assert "Exit 0: go on" in move
+    assert "the tests pass at the base: fix the test first" in move
+    assert "`PROVE-RED APPARATUS:`" in move
+    assert "stop, implement nothing, and return BLOCKED quoting the line" in move
+
+
+def test_next_implementer_corrects_a_name_or_an_empty_file_before_it_stops():
+    """A misspelled import is a red Test at the gate, with a retry, and apparatus here, so the
+    move has the implementer correct it and run the command again before it stops."""
+    move = next(m for m in _implementer_moves() if "`Red proof:`" in m)
+    line = move.index("A line starting `PROVE-RED APPARATUS:`")
+    check = move.index(
+        "you may correct two things, a name your test misspells against the brief or the code "
+        "and an empty file you did not create at its planned path. Correct it and run the command "
+        "once more"
+    )
+    stop = move.index("If there is neither to correct, or the line comes back, stop, implement")
+    assert line < check < stop
+    assert "the same way" not in move
+
+
+def test_next_implementer_never_changes_the_layout_to_pass_the_red_proof():
+    """In the eval run of 2026-12-30 an implementer read the engine's source, moved the planned
+    package lib/newmod/__init__.py to lib/newmod.py, passed the proof and called the move a
+    sanctioned correction in a Ruling."""
+    move = next(m for m in _implementer_moves() if "`Red proof:`" in m)
+    ban = move.index(
+        "Never change a planned path, a package's layout or what your test imports to get past "
+        "the proof, and do not look in the engine for a layout it accepts: no ruling covers that."
+    )
+    assert move.index("run the command once more") < ban < move.index("If there is neither")
+
+
+def test_next_implementer_skips_the_early_red_proof_on_a_comment_only_fix_round():
+    """gate skips its own red proof there (COMMENT_ONLY_ROUND in scripts/next_auto.py) and the
+    prove-red command does not, so the command would refuse a round the gate passes. The move
+    names what the engine counts, since a round that changes a docstring is one the gate asks
+    for a red."""
+    move = next(m for m in _implementer_moves() if "`Red proof:`" in m)
+    md, rst, txt = next_auto.DOC_SUFFIXES
+    assert (
+        f"Skip this move on a fix round that changes only comment lines or `{md}`, `{rst}` and "
+        f"`{txt}` files: it has no red to prove, and the gate asks for none. A docstring counts "
+        "as code, so a round that changes one does not skip it."
+    ) in move
+    assert next_auto.comment_only("a.py", ["# why"])
+    assert not next_auto.comment_only("a.py", ['"""Why."""'])
+
+
+def test_next_implementer_creates_the_steps_empty_modules_before_the_red_proof():
+    """Without the file the engine reads the import as a module that is not the step's
+    (test_the_red_proof_needs_the_empty_file_of_a_module_the_step_adds)."""
+    move = next(m for m in _implementer_moves() if "`Red proof:`" in m)
+    empty = "create each new module the step adds as an empty file at its planned path"
+    assert move.index(empty) < move.index("`Red proof:`")
+
+
+def test_next_implementer_keeps_its_ban_on_git_add_and_says_the_engine_stages():
+    flat = " ".join((AGENTS / "next-implementer.md").read_text(encoding="utf-8").split())
+    rule_2 = flat[flat.index("2. **Never commit.**") : flat.index("3. **Never edit the gate's")]
+    assert "Do not run `git commit`, `git add`, or any other mutating git command." in rule_2
+    assert "The engine stages your work itself when it runs, the red proof included." in rule_2
+
+
+def test_next_md_item_2_treats_an_early_apparatus_as_the_gates():
+    item_2 = next(ln for ln in _auto_section().splitlines() if ln.startswith("2. "))
+    early = item_2[item_2.index("A `BLOCKED` that quotes a `PROVE-RED APPARATUS:` line") :]
+    assert "is treated as a `GATE APPARATUS`" in early
+    stop = ("item 5's retry does not apply", "`python3 $AUTO revert K`",
+            "`python3 $AUTO set K blocked-apparatus --note-file ...`", "then a stop")  # fmt: skip
+    assert [early.index(words) for words in stop] == sorted(early.index(w) for w in stop)
+
+
+# ---- adw 3.5.13 Step 9: the note's mutation claim is retired (spec Requirement 1) --------------
+
+
+def test_next_md_item_4_reads_the_mutation_value_from_the_result_file():
+    item_4 = next(ln for ln in _auto_section().splitlines() if ln.startswith("4. "))
+    assert "`commit K` reads the result file's `mutation` value" in item_4
+    assert "mutation killed" not in _auto_section()
+
+
+def test_next_reviewer_judges_the_declared_mutant_and_not_its_presence():
+    """The gate ran the mutant, so its evidence is not the reviewer's to look for; whether it
+    breaks the guard the new test asserts on is."""
+    flat = " ".join((AGENTS / "next-reviewer.md").read_text(encoding="utf-8").split())
+    assert "whether the declared mutant breaks the guard the new test asserts on" in flat
+    assert "is an Important finding" in flat[flat.index("whether the declared mutant breaks") :]
+    assert "skipped the mutation check" not in flat

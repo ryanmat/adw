@@ -1,0 +1,108 @@
+bringing up nodes...
+bringing up nodes...
+
+........................................................................ [ 58%]
+................................................FEFF                     [100%]
+==================================== ERRORS ====================================
+_______________ ERROR at setup of test_the_store_keeps_an_entry ________________
+[gw0] darwin -- Python 3.13.14 /repo/.venv/bin/python
+
+    @pytest.fixture
+    def store():
+        slow()
+>       raise RuntimeError("the store did not start")
+E       RuntimeError: the store did not start
+
+tests/test_red.py:37: RuntimeError
+=================================== FAILURES ===================================
+_______________________ test_a_cut_ledger_reads_as_empty _______________________
+[gw3] darwin -- Python 3.13.14 /repo/.venv/bin/python
+
+    @pytest.mark.skipif("parse" not in SHAPES, reason="green in this run")
+    def test_a_cut_ledger_reads_as_empty():
+        slow()
+>       assert json.loads('{"entries": [') == {}
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_red.py:31: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/python/lib/python3.13/json/__init__.py:352: in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+/python/lib/python3.13/json/decoder.py:345: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0x10854c050>, s = '{"entries": ['
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+            obj, end = self.scan_once(s, idx)
+        except StopIteration as err:
+>           raise JSONDecodeError("Expecting value", s, err.value) from None
+E           json.decoder.JSONDecodeError: Expecting value: line 1 column 14 (char 13)
+
+/python/lib/python3.13/json/decoder.py:363: JSONDecodeError
+________ test_the_ledger_counts_every_entry_it_was_given_by_the_reader _________
+[gw1] darwin -- Python 3.13.14 /repo/.venv/bin/python
+
+    @pytest.mark.skipif("count" not in SHAPES, reason="green in this run")
+    def test_the_ledger_counts_every_entry_it_was_given_by_the_reader():
+        slow()
+        entries = ["a", "b", "c"]
+>       assert entries == (4 if "other" not in SHAPES else None)
+E       AssertionError: assert ['a', 'b', 'c'] == 4
+
+tests/test_red.py:19: AssertionError
+________ test_the_ledger_file_is_written_where_the_reader_looks_for_it _________
+[gw1] darwin -- Python 3.13.14 /repo/.venv/bin/python
+
+tmp_path = PosixPath('/private/tmp/pytest-of-user/pytest-144/popen-gw1/test_the_ledger_file_is_writte0')
+
+    @pytest.mark.skipif("missing" not in SHAPES, reason="green in this run")
+    def test_the_ledger_file_is_written_where_the_reader_looks_for_it(tmp_path):
+        slow()
+>       (tmp_path / "ledger.json").read_text()
+
+tests/test_red.py:25: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/python/lib/python3.13/pathlib/_local.py:546: in read_text
+    return PathBase.read_text(self, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/python/lib/python3.13/pathlib/_abc.py:632: in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = PosixPath('/private/tmp/pytest-of-user/pytest-144/popen-gw1/test_the_ledger_file_is_writte0/ledger.json')
+mode = 'r', buffering = -1, encoding = 'locale', errors = None, newline = None
+
+    def open(self, mode='r', buffering=-1, encoding=None,
+             errors=None, newline=None):
+        """
+        Open the file pointed to by this path and return a file object, as
+        the built-in open() function does.
+        """
+        if "b" not in mode:
+            encoding = io.text_encoding(encoding)
+>       return io.open(self, mode, buffering, encoding, errors, newline)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: '/private/tmp/pytest-of-user/pytest-144/popen-gw1/test_the_ledger_file_is_writte0/ledger.json'
+
+/python/lib/python3.13/pathlib/_local.py:537: FileNotFoundError
+=========================== short test summary info ============================
+FAILED tests/test_red.py::test_a_cut_ledger_reads_as_empty - json.decoder.JSO...
+FAILED tests/test_red.py::test_the_ledger_counts_every_entry_it_was_given_by_the_reader
+FAILED tests/test_red.py::test_the_ledger_file_is_written_where_the_reader_looks_for_it
+ERROR tests/test_red.py::test_the_store_keeps_an_entry - RuntimeError: the st...
+3 failed, 120 passed, 1 error in 0.61s

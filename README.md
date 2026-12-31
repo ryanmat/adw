@@ -1,4 +1,4 @@
-<p align="center"><img src="https://github.com/ryanmat/adw/releases/download/v3.5.12/adw-logo.png" alt="ADW" width="720"></p>
+<p align="center"><img src="https://github.com/ryanmat/adw/releases/download/v3.5.13/adw-logo.png" alt="ADW" width="720"></p>
 
 The intent, spec, plan, run pipeline for Claude Code: a person writes the intent by hand, `/adw:spec` writes the spec, `/adw:plan-tdd` writes the test-driven plan, and `/adw:next` executes it in chunk-paced attended batches or unattended to a pull request, with deterministic checks on the code and graded evals on model behavior.
 
@@ -17,7 +17,7 @@ Nothing in the plugin is standing agent context; every piece is loaded by the pl
 Python 3.12 or later on `PATH` as `python3` (the scripts and hooks are standard library and run on whichever `python3` Claude Code finds first; a lower version prints one line and the hooks stand down, except the guard hook, which keeps its denials from 3.9), `uv` for a Python project, and `gh` logged in for pull requests. Install at user scope, pinned to a release tag:
 
 ```bash
-claude plugin marketplace add ryanmat/adw@v3.5.12
+claude plugin marketplace add ryanmat/adw@v3.5.13
 claude plugin install adw@adw --scope user
 ```
 
@@ -35,7 +35,7 @@ Unattended runs need an owner allow-list before they do anything. Set it in the 
 
 With no `ADW_OWNERS`, every preflight refuses.
 
-Two machines agree when their installed records carry the same commit SHA. The record carries the tag's commit (v3.5.11 is 4a182d2), not the head of `main`, which moves with documentation commits between releases:
+Two machines agree when their installed records carry the same commit SHA. The record carries the tag's commit (v3.5.12 is 6918d7e), not the head of `main`, which moves with documentation commits between releases:
 
 ```bash
 python3 -c 'import json,os;p=os.path.join(os.environ.get("CLAUDE_CONFIG_DIR",os.path.expanduser("~/.claude")),"plugins","installed_plugins.json");d=json.load(open(p))["plugins"];print(json.dumps({k:v for k,v in d.items() if k.startswith("adw@")},indent=1))'
@@ -102,7 +102,7 @@ An intent sits above a spec: the outcome that several pieces of work serve toget
 - `scripts/next_auto.py` - every git and gh operation of an unattended run, plus the deterministic gate, the attended `check` and `commit`, the merge gate, and the delivery record's call points for a plan whose Conventions carry `Record`.
 - `scripts/next_projection.py` - the delivery projection: a SQLite view over records, specs, pull requests and their trailers, intents, rulings and ledgers, with its typed queries.
 - `skills/markdown/SKILL.md` - the house-style Markdown deliverables skill; also uploadable to Claude Desktop via Settings > Features > Skills.
-- `tests/` - the suite for the scripts, the hooks, the command grammar, and the plugin layout. Real git repos with a local bare origin, no mocks. Fixtures are synthetic: the plans and records under `tests/fixtures/` keep the structure of real ones with their free text regenerated.
+- `tests/` - the suite for the scripts, the hooks, the command grammar, and the plugin layout. Real git repos with a local bare origin, no mocks. The plans and records under `tests/fixtures/` are synthetic: they keep the structure of real ones with their free text regenerated. `tests/fixtures/next-auto/` holds six session events copied from eval runs with their ids replaced.
 - `evals/next-auto/` - scenario evals for unattended runs, graded on git and PR state rather than by a judge. They drive the real CLI against a fixture repository you own and record cost per scenario.
 - `evals/lib/` - the git fixture builder and the eval ledger record the tests and the harness share.
 
@@ -122,7 +122,7 @@ Read from the environment, which for Claude Code means the `env` block of the us
 
 ```bash
 uv sync --locked                            # .python-version names 3.14; uv fetches it if absent, and 3.12 is the floor
-uv run pytest                               # scripts, hooks, the docs-grammar guards, and the plugin layout; about seven minutes
+uv run pytest                               # scripts, hooks, the docs-grammar guards, and the plugin layout; 14 to 20 minutes on a laptop
 uv run ruff check .
 uv run --isolated --python 3.12 pytest -q   # the floor the scripts run on
 claude plugin validate --strict .

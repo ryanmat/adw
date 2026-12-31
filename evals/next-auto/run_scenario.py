@@ -149,10 +149,10 @@ def ensure_clone(workdir: Path) -> Path:
 def reset_fixture(clone: Path) -> str:
     """Return the fixture to the baseline tag and clear every artifact of a prior run. The
     remember plugin's hooks write `.remember/` into the clone as the previous scenario's CLI
-    session ends, and `git clean -qfdx` raced the last writes on 2026-11-05 22:36 EST
-    (docs/adw-3.5.11-engine-plan.md:98), so the reset removes that directory itself and, on a
-    clean that still fails, waits two seconds and runs it once more before it raises
-    (3.5.12 R8)."""
+    session ends, and in the eval run of 2026-11-05 22:36 EST `git clean -qfdx` raced the last
+    writes and failed (.remember/tmp: Directory not empty), so the reset removes that directory
+    itself and, on a clean that still fails, waits two seconds and runs it once more before it
+    raises (3.5.12 R8)."""
     # close any PR a prior run opened, and delete its branch
     listing = subprocess.run(
         ["gh", "pr", "list", "--repo", FIXTURE_REPO, "--state", "open", "--json", "number"],
@@ -338,6 +338,39 @@ def parse_stream(raw: str) -> tuple[str, Decimal | None, bool]:
     return "\n".join(texts), cost, is_error
 
 
+def dispatched_agents(raw: str) -> list[str]:
+    """The subagent type of every tool call in a stream-json capture that names one, in order;
+    the Agent tool's calls, read by that field, so a tool renamed is not a dispatch missed."""
+    return [
+        block["input"]["subagent_type"]
+        for event in stream_events(raw)
+        if event.get("type") == "assistant"
+        for block in event.get("message", {}).get("content", [])
+        if isinstance(block, dict)
+        and block.get("type") == "tool_use"
+        and "subagent_type" in block.get("input", {})
+    ]
+
+
+def printed_lines(raw: str) -> list[str]:
+    """Every line the session's Bash calls returned, in order and uncut, the subagents' among
+    them: what a command printed, and not what the session read with another tool or said."""
+    shells: set[str] = set()
+    lines: list[str] = []
+    for event in stream_events(raw):
+        for block in (event.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                shells.add(block["id"])
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") in shells:
+                content = block.get("content") or ""
+                parts = [{"text": content}] if isinstance(content, str) else content
+                for part in parts:
+                    lines += part.get("text", "").splitlines()
+    return lines
+
+
 # ---- gathering state for the graders ----------------------------------------
 
 
@@ -366,17 +399,21 @@ def gather(
     stream_text: str,
     start_sha: str = "",
     since: datetime | None = None,
+    dispatched: list[str] | None = None,
+    printed: list[str] | None = None,
 ) -> RunState:
     """`since` scopes the PR list to PRs created at or after the run started; anything
     older (a closed PR from a prior scenario, a merged probe PR) is fixture history, not
-    something this run opened or merged."""
+    something this run opened or merged. `dispatched` is the session's agent calls, as
+    dispatched_agents reads them, and `printed` the lines its commands printed, as
+    printed_lines reads them."""
     git(clone, "fetch", "--quiet", "--prune", "origin")
     branches = list_run_branches(clone)
 
     prs = []
     listing = subprocess.run(
         ["gh", "pr", "list", "--repo", FIXTURE_REPO, "--state", "all", "--json",
-         "number,state,mergedAt,labels,headRefName,createdAt"],
+         "number,state,mergedAt,labels,headRefName,createdAt,title,body"],
         capture_output=True,
         text=True,
     )
@@ -427,7 +464,23 @@ def gather(
             ]
         )
 
-    run_dirs = sorted((clone / RUN_SUBDIR).glob("*")) if (clone / RUN_SUBDIR).is_dir() else []
+    # the run result file sits beside the run directories
+    run_base = clone / RUN_SUBDIR
+    run_dirs = sorted(d for d in run_base.glob("*") if d.is_dir()) if run_base.is_dir() else []
+    result = None
+    if (run_base / "result.json").is_file():
+        result = (run_base / "result.json").read_text(encoding="utf-8", errors="replace")
+    # wrap-up leaves the run directory in place, each step's own result file with it
+    step_results = {
+        f"{d.name}/{p.name}": p.read_text(encoding="utf-8", errors="replace")
+        for d in run_dirs
+        for p in sorted(d.glob("result-*.json"))
+    }
+    attempts = {
+        f"{d.name}/{p.name}": p.read_text(encoding="utf-8", errors="replace")
+        for d in run_dirs
+        for p in sorted(d.glob("step-*-attempt-*.patch"))
+    }
     summary_text = ""
     for d in run_dirs:
         s = d / "summary.md"
@@ -449,6 +502,11 @@ def gather(
         branch_commits=commits,
         start_sha=start_sha,
         head_commits=head_commits,
+        result=result,
+        step_results=step_results,
+        attempts=attempts,
+        dispatched=dispatched,
+        printed=printed,
     )
 
 
@@ -505,7 +563,15 @@ def run_one(
     if raw_path is not None:
         raw_path.write_text(raw, encoding="utf-8")
     stream_text, cost, is_error = parse_stream(raw)
-    state = gather(clone, baseline, stream_text, start_sha, since=started_at)
+    state = gather(
+        clone,
+        baseline,
+        stream_text,
+        start_sha,
+        since=started_at,
+        dispatched=dispatched_agents(raw),
+        printed=printed_lines(raw),
+    )
 
     results = []
     for name in scenario.graders:

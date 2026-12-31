@@ -15,7 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 # the three import-bound hooks, floor 3.12; the guard hook keeps its denials from 3.9 (3.5.10
-# spec R5, rul-7a3e51f7fc) and has its own floor line below
+# spec R5) and has its own floor line below
 HOOKS = [
     "hooks/ruling-log.py",
     "hooks/ruling-recall.py",

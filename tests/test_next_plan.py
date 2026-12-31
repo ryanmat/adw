@@ -318,7 +318,7 @@ def test_an_unclosed_fence_runs_to_the_end_of_the_file():
 
 
 def test_append_lands_before_a_fenced_header_as_plan_hash_reads_the_section():
-    """rul-850bfc4ad6 (2026-11-08, the Chunk D review): the append's section end is
+    """The Chunk D review of 2026-11-08: the append's section end is
     plan_hash's byte rule, any `## ` line, fenced or not, so an entry never lands in text the
     hash reads and an approved plan keeps its hash through its appends."""
     text = CANON.replace(
@@ -333,7 +333,7 @@ def test_append_lands_before_a_fenced_header_as_plan_hash_reads_the_section():
     assert next_plan.plan_hash(out) == next_plan.plan_hash(text)
 
 
-# rul-d97374d6fe (2026-11-08, the Chunk D review): the three scans R9(b) left reading fences
+# the Chunk D review of 2026-11-08: the three scans R9(b) left reading fences
 def test_in_grammar_ignores_a_fenced_conventions_header(tmp_path):
     text = (
         "# X Implementation Plan\n\n```\n## Conventions binding every step\n```\n\n"
@@ -2164,7 +2164,7 @@ def test_validate_names_a_malformed_size_once_and_never_as_over_the_gate():
 
 # ---- adw 3.5.8: the Shares Conventions line (ai-dlc-record R14 amendment (4)) -------------
 
-# Fixture shape: the classes are the five the amendment of 2026-10-30 names, rul-3c4db5a3fb.
+# Fixture shape: the classes are the five the amendment of 2026-10-30 names.
 def _with_shares(text: str, value: str) -> str:
     """The plan with a Shares line after Lint in its Conventions."""
     lint = "- Lint: uv run ruff check .\n"
